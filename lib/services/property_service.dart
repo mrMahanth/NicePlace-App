@@ -187,7 +187,8 @@ class PropertyService {
 
   static Future<Map<String, dynamic>> fetchPropertyRaw(int propertyId) async {
     final url = Uri.parse("${ApiService.baseUrl}/properties/$propertyId/");
-    final response = await ApiService.getWithRetry(url);
+    final response = await ApiService.authorizedRequest((token) =>
+        http.get(url, headers: {"Authorization": "Bearer $token"}));
 
     if (response.statusCode == 200) {
       return jsonDecode(response.body);
