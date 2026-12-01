@@ -1,6 +1,9 @@
 import 'package:flutter/material.dart';
 import '../services/project_service.dart';
+import '../utils/api_error.dart';
+import '../utils/auto_refresh.dart';
 import '../utils/number_utils.dart';
+import 'post_project_details_screen.dart';
 import 'project_units_detail_screen.dart';
 
 class MyProjectsScreen extends StatefulWidget {
@@ -12,19 +15,20 @@ class MyProjectsScreen extends StatefulWidget {
 
 class _MyProjectsScreenState extends State<MyProjectsScreen> {
   List<Map<String, dynamic>> _projects = [];
-  bool _isLoading = true;
+  bool _loading = true;
   String? _loadError;
-  String _statusFilter = 'all';
+  String _filter = 'all';
+  late final AutoRefresher _auto;
 
-  static const List<Map<String, String>> _filterOptions = [
-    {'value': 'all', 'label': 'All'},
-    {'value': 'draft', 'label': 'Draft'},
-    {'value': 'under_review', 'label': 'Under Review'},
-    {'value': 'approved', 'label': 'Approved'},
-    {'value': 'rejected', 'label': 'Rejected'},
+  static const _filters = [
+    ['all', 'All'],
+    ['draft', 'Draft'],
+    ['under_review', 'Under Review'],
+    ['approved', 'Approved'],
+    ['rejected', 'Rejected'],
   ];
 
-  static const Map<String, String> _unitSuffixes = {
+  static const _suffix = {
     'per_day': '/day',
     'per_month': '/month',
     'per_year': '/year',
@@ -34,131 +38,131 @@ class _MyProjectsScreenState extends State<MyProjectsScreen> {
   @override
   void initState() {
     super.initState();
-    _loadProjects();
+    _auto = AutoRefresher(onRefresh: _silentLoad, seconds: 15);
+    _load();
   }
 
-  Future<void> _loadProjects() async {
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _auto.start(context);
+  }
+
+  @override
+  void dispose() {
+    _auto.dispose();
+    super.dispose();
+  }
+
+  Future<void> _load() async {
     setState(() {
-      _isLoading = true;
+      _loading = true;
       _loadError = null;
     });
     try {
-      final projects = await ProjectService.fetchMyProjects();
+      final p = await ProjectService.fetchMyProjects();
+      if (!mounted) return;
       setState(() {
-        _projects = projects;
-        _isLoading = false;
+        _projects = p;
+        _loading = false;
       });
-    } catch (e) {
+    } catch (_) {
+      if (!mounted) return;
       setState(() {
-        _loadError = "Could not load your projects. Please check your internet connection.";
-        _isLoading = false;
+        _loadError = 'Could not load your projects. Please check your internet connection.';
+        _loading = false;
       });
     }
   }
 
-  List<Map<String, dynamic>> get _filteredProjects {
-    if (_statusFilter == 'all') return _projects;
-    return _projects.where((p) => p['approval_status'] == _statusFilter).toList();
+  // Approve / reject website par ho to yahan khud badle
+  Future<void> _silentLoad() async {
+    final p = await ProjectService.fetchMyProjects();
+    if (!mounted) return;
+    setState(() {
+      _projects = p;
+      _loadError = null;
+      _loading = false;
+    });
   }
 
-  Color _statusColor(String status) {
-    switch (status) {
-      case 'draft':
-        return Colors.grey;
-      case 'under_review':
-        return Colors.orange;
-      case 'approved':
-        return Colors.green;
-      case 'rejected':
-        return Colors.red;
-      default:
-        return Colors.grey;
-    }
-  }
+  List<Map<String, dynamic>> get _shown =>
+      _filter == 'all' ? _projects : _projects.where((p) => p['approval_status'] == _filter).toList();
 
-  String _statusLabel(String status) {
-    if (status == 'under_review') return 'Under Review';
-    return status.isEmpty ? '' : status[0].toUpperCase() + status.substring(1);
-  }
+  Color _color(String s) => switch (s) {
+        'under_review' => Colors.orange,
+        'approved' => Colors.green,
+        'rejected' => Colors.red,
+        _ => Colors.grey,
+      };
 
-  String _startingPriceLabel(Map<String, dynamic> project) {
-    final amount = NumberUtils.parseFlexibleDouble(project['starting_price']);
+  String _label(String s) => switch (s) {
+        'under_review' => 'Under Review',
+        'approved' => 'Approved',
+        'rejected' => 'Rejected',
+        _ => 'Draft',
+      };
+
+  String _price(Map<String, dynamic> p) {
+    final amount = NumberUtils.parseFlexibleDouble(p['starting_price']);
     if (amount == null) return 'Starting price not set';
-    final unit = project['starting_price_unit'] as String? ?? '';
-    final suffix = _unitSuffixes[unit] ?? '';
-    return 'Starting ₹${NumberUtils.formatPrice(amount)}$suffix';
+    return 'Starting ₹${NumberUtils.formatPrice(amount)}${_suffix[p['starting_price_unit']] ?? ''}';
   }
 
-  String? _coverPhotoUrl(Map<String, dynamic> project) {
-    final mediaList = project['media'] as List<dynamic>? ?? [];
-    final images = mediaList.where((m) => m['media_type'] == 'image').toList();
+  String? _cover(Map<String, dynamic> p) {
+    final images = (p['media'] as List<dynamic>? ?? []).where((m) => m is Map && m['media_type'] == 'image').toList();
     if (images.isEmpty) return null;
     final cover = images.where((m) => m['is_cover'] == true).toList();
-    return (cover.isNotEmpty ? cover.first : images.first)['file'];
+    return ((cover.isNotEmpty ? cover.first : images.first) as Map)['file']?.toString();
   }
 
-  Future<void> _confirmDelete(Map<String, dynamic> project) async {
-    final name = project['name'] as String?;
-    final confirmed = await showDialog<bool>(
+  Future<void> _edit(Map<String, dynamic> project) async {
+    await Navigator.push(
+      context,
+      MaterialPageRoute(builder: (_) => PostProjectDetailsScreen(projectId: project['id'] as int)),
+    );
+    if (mounted) _silentLoad();
+  }
+
+  Future<void> _delete(Map<String, dynamic> project) async {
+    final name = (project['name'] ?? '').toString();
+    final ok = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
-        title: const Text("Delete Project"),
-        content: Text(
-          "Delete \"${(name?.isNotEmpty ?? false) ? name : 'this draft project'}\"? This cannot be undone.",
-        ),
+        title: const Text('Delete Project'),
+        content: Text('Delete "${name.isEmpty ? 'this draft project' : name}"? This cannot be undone.'),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text("Cancel")),
-          TextButton(onPressed: () => Navigator.pop(dialogContext, true), child: const Text("Delete")),
+          TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text('Cancel')),
+          ElevatedButton(onPressed: () => Navigator.pop(dialogContext, true), child: const Text('Delete')),
         ],
       ),
     );
-    if (confirmed != true) return;
-
-    final result = await ProjectService.deleteProject(project['id']);
+    if (ok != true || !mounted) return;
+    final r = await ProjectService.deleteProject(project['id'] as int);
     if (!mounted) return;
-
-    if (result["success"] == true) {
-      setState(() => _projects.removeWhere((p) => p['id'] == project['id']));
-    } else {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text("Could not delete. Please try again.")),
-      );
+    if (r['success'] != true) {
+      await ApiError.show(context, ApiError.fromBody(r['error']));
+      return;
     }
+    setState(() => _projects.removeWhere((p) => p['id'] == project['id']));
   }
 
-  void _editComingSoon() {
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text("Editing existing projects is coming soon.")),
-    );
-  }
-
-  void _openUnits(Map<String, dynamic> project) {
-    Navigator.push(
-      context,
-      MaterialPageRoute(
-        builder: (_) => ProjectUnitsDetailScreen(
-          projectId: project['id'],
-          projectName: project['name'] ?? '',
-        ),
-      ),
-    );
-  }
-
-  Widget _projectCard(Map<String, dynamic> project) {
-    final status = project['approval_status'] as String? ?? 'draft';
-    final isDraft = status == 'draft';
-    final rejectionReason = project['rejection_reason'] as String? ?? '';
-    final showRejection = status == 'rejected' && rejectionReason.isNotEmpty;
-    final coverUrl = _coverPhotoUrl(project);
-    final name = project['name'] as String? ?? '';
-    final locality = project['locality'] as String? ?? '';
-    final city = project['city'] as String? ?? '';
+  Widget _card(Map<String, dynamic> p) {
+    final status = (p['approval_status'] ?? 'draft').toString();
+    final reason = (p['rejection_reason'] ?? '').toString();
+    final name = (p['name'] ?? '').toString();
+    final where = [(p['locality'] ?? '').toString(), (p['city'] ?? '').toString()].where((s) => s.isNotEmpty).join(', ');
+    final cover = _cover(p);
+    final incomplete = p['details_complete'] != true;
 
     return Card(
       margin: const EdgeInsets.only(bottom: 12),
       child: InkWell(
-        onTap: () => _openUnits(project),
         borderRadius: BorderRadius.circular(8),
+        onTap: () => Navigator.push(
+          context,
+          MaterialPageRoute(builder: (_) => ProjectUnitsDetailScreen(projectId: p['id'] as int, projectName: name)),
+        ),
         child: Padding(
           padding: const EdgeInsets.all(10),
           child: Row(
@@ -166,78 +170,59 @@ class _MyProjectsScreenState extends State<MyProjectsScreen> {
             children: [
               ClipRRect(
                 borderRadius: BorderRadius.circular(8),
-                child: coverUrl != null
-                    ? Image.network(
-                        coverUrl,
-                        width: 80,
-                        height: 80,
-                        fit: BoxFit.cover,
-                        errorBuilder: (_, __, ___) => Container(
-                          width: 80,
-                          height: 80,
-                          color: Colors.grey.shade300,
-                          child: const Icon(Icons.broken_image),
-                        ),
-                      )
-                    : Container(
-                        width: 80,
-                        height: 80,
-                        color: Colors.grey.shade300,
-                        child: const Icon(Icons.apartment_outlined),
-                      ),
+                child: cover != null
+                    ? Image.network(cover, width: 80, height: 80, fit: BoxFit.cover,
+                        errorBuilder: (c, e, s) => Container(width: 80, height: 80, color: Colors.grey.shade300, child: const Icon(Icons.broken_image)))
+                    : Container(width: 80, height: 80, color: Colors.grey.shade300, child: const Icon(Icons.apartment_outlined)),
               ),
               const SizedBox(width: 12),
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(
-                      name.isEmpty ? "(Unnamed project)" : name,
-                      style: const TextStyle(fontWeight: FontWeight.bold),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                    if (locality.isNotEmpty || city.isNotEmpty)
-                      Text(
-                        [locality, city].where((s) => s.isNotEmpty).join(', '),
-                        style: const TextStyle(fontSize: 12, color: Colors.black54),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                      ),
+                    Text(name.isEmpty ? '(Unnamed project)' : name,
+                        style: const TextStyle(fontWeight: FontWeight.bold), maxLines: 1, overflow: TextOverflow.ellipsis),
+                    if (where.isNotEmpty)
+                      Text(where, style: const TextStyle(fontSize: 12, color: Colors.black54), maxLines: 1, overflow: TextOverflow.ellipsis),
                     const SizedBox(height: 4),
-                    Text(_startingPriceLabel(project), style: const TextStyle(fontSize: 13)),
+                    Text(_price(p), style: const TextStyle(fontSize: 13)),
                     const SizedBox(height: 4),
-                    Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                      decoration: BoxDecoration(
-                        color: _statusColor(status).withOpacity(0.15),
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                      child: Text(
-                        _statusLabel(status),
-                        style: TextStyle(
-                          fontSize: 11,
-                          color: _statusColor(status),
-                          fontWeight: FontWeight.w600,
+                    Wrap(
+                      spacing: 6,
+                      children: [
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                          decoration: BoxDecoration(color: _color(status).withValues(alpha: 0.15), borderRadius: BorderRadius.circular(12)),
+                          child: Text(_label(status),
+                              style: TextStyle(fontSize: 11, color: _color(status), fontWeight: FontWeight.w600)),
                         ),
-                      ),
+                        if (incomplete)
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                            decoration: BoxDecoration(color: Colors.orange.withValues(alpha: 0.15), borderRadius: BorderRadius.circular(12)),
+                            child: const Text('Incomplete', style: TextStyle(fontSize: 11, color: Colors.orange, fontWeight: FontWeight.w600)),
+                          ),
+                      ],
                     ),
-                    if (showRejection) ...[
+                    if (status == 'rejected' && reason.isNotEmpty) ...[
                       const SizedBox(height: 6),
-                      Text(
-                        "Rejected: $rejectionReason",
-                        style: const TextStyle(fontSize: 12, color: Colors.red),
-                      ),
+                      Text('Rejected: $reason', style: const TextStyle(fontSize: 12, color: Colors.red)),
+                      const Text('Fix it with Edit, then Save & Continue to send it again.',
+                          style: TextStyle(fontSize: 11, color: Colors.black54)),
                     ],
-                    const SizedBox(height: 8),
+                    if (status == 'under_review')
+                      const Padding(
+                        padding: EdgeInsets.only(top: 6),
+                        child: Text('Waiting for admin approval.', style: TextStyle(fontSize: 12, color: Colors.black54)),
+                      ),
                     Row(
                       children: [
-                        TextButton(onPressed: _editComingSoon, child: const Text("Edit")),
-                        if (isDraft)
+                        TextButton(onPressed: () => _edit(p), child: Text(incomplete ? 'Continue Setup' : 'Edit')),
+                        if (status == 'draft')
                           TextButton(
-                            onPressed: () => _confirmDelete(project),
+                            onPressed: () => _delete(p),
                             style: TextButton.styleFrom(foregroundColor: Colors.red),
-                            child: const Text("Delete"),
+                            child: const Text('Delete'),
                           ),
                       ],
                     ),
@@ -254,8 +239,8 @@ class _MyProjectsScreenState extends State<MyProjectsScreen> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text("My Projects")),
-      body: _isLoading
+      appBar: AppBar(title: const Text('My Projects')),
+      body: _loading
           ? const Center(child: CircularProgressIndicator())
           : _loadError != null
               ? Center(
@@ -264,40 +249,42 @@ class _MyProjectsScreenState extends State<MyProjectsScreen> {
                     children: [
                       Text(_loadError!),
                       const SizedBox(height: 12),
-                      ElevatedButton(onPressed: _loadProjects, child: const Text("Try Again")),
+                      ElevatedButton(onPressed: _load, child: const Text('Try Again')),
                     ],
                   ),
                 )
-              : Column(
-                  children: [
-                    SizedBox(
-                      height: 44,
-                      child: ListView(
-                        scrollDirection: Axis.horizontal,
-                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-                        children: _filterOptions.map((opt) {
-                          final selected = _statusFilter == opt['value'];
-                          return Padding(
-                            padding: const EdgeInsets.only(right: 8),
-                            child: ChoiceChip(
-                              label: Text(opt['label']!),
-                              selected: selected,
-                              onSelected: (_) => setState(() => _statusFilter = opt['value']!),
-                            ),
-                          );
-                        }).toList(),
+              : RefreshIndicator(
+                  onRefresh: _load,
+                  child: Column(
+                    children: [
+                      SizedBox(
+                        height: 44,
+                        child: ListView(
+                          scrollDirection: Axis.horizontal,
+                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+                          children: [
+                            for (final f in _filters)
+                              Padding(
+                                padding: const EdgeInsets.only(right: 8),
+                                child: ChoiceChip(
+                                  label: Text(f[1]),
+                                  selected: _filter == f[0],
+                                  onSelected: (_) => setState(() => _filter = f[0]),
+                                ),
+                              ),
+                          ],
+                        ),
                       ),
-                    ),
-                    Expanded(
-                      child: _filteredProjects.isEmpty
-                          ? const Center(
-                              child: Text("No projects found.", style: TextStyle(color: Colors.black54)))
-                          : ListView(
-                              padding: const EdgeInsets.all(12),
-                              children: _filteredProjects.map(_projectCard).toList(),
-                            ),
-                    ),
-                  ],
+                      Expanded(
+                        child: _shown.isEmpty
+                            ? ListView(children: const [
+                                SizedBox(height: 100),
+                                Center(child: Text('No projects found.', style: TextStyle(color: Colors.black54))),
+                              ])
+                            : ListView(padding: const EdgeInsets.all(12), children: _shown.map(_card).toList()),
+                      ),
+                    ],
+                  ),
                 ),
     );
   }

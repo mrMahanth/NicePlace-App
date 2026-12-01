@@ -10,6 +10,7 @@ import '../services/listing_patch_service.dart';
 import '../utils/api_error.dart';
 import '../utils/autosaver.dart';
 import '../utils/wizard_exit.dart';
+import '../utils/listing_issues.dart';
 
 class PostPropertyBasicDetailsScreen extends StatefulWidget {
   final int propertyId;
@@ -464,6 +465,7 @@ class _PostPropertyBasicDetailsScreenState
     if (!mounted) return;
 
     if (result["success"] == true) {
+      ListingIssues.clearWhere(ListingIssues.isBasic);
       if (widget.isEditMode) {
         // Edit flow: agle wizard-step par push nahi karte, seedha Edit Menu par wapas
         Navigator.pop(context, true);
@@ -568,12 +570,19 @@ class _PostPropertyBasicDetailsScreenState
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
+            IssueBanner(match: ListingIssues.isBasic),
             TextField(
               controller: _titleController,
-              decoration: const InputDecoration(
+              onChanged: (_) {
+                if (ListingIssues.active) setState(() {});
+              },
+              decoration: InputDecoration(
                 labelText: "Title",
                 hintText: "e.g. 2BHK Flat near Boring Road",
-                border: OutlineInputBorder(),
+                border: const OutlineInputBorder(),
+                errorText: (ListingIssues.has('title') && _titleController.text.trim().isEmpty)
+                    ? 'This field is required.'
+                    : null,
               ),
             ),
             const SizedBox(height: 16),
@@ -724,6 +733,8 @@ class _PostPropertyBasicDetailsScreenState
                 options: MapOptions(
                   initialCenter: _selectedPoint ?? _patnaCenter,
                   initialZoom: 13,
+                  interactionOptions:
+                      InteractionOptions(flags: InteractiveFlag.all & ~InteractiveFlag.rotate),
                   onTap: (tapPosition, point) => _onMapTapped(point),
                 ),
                 children: [
@@ -737,6 +748,8 @@ class _PostPropertyBasicDetailsScreenState
                         point: _selectedPoint!,
                         width: 40,
                         height: 40,
+                        alignment: Alignment.topCenter,
+                        rotate: true,
                         child: const Icon(Icons.location_pin, color: Colors.red, size: 40),
                       ),
                     ]),
@@ -759,10 +772,16 @@ class _PostPropertyBasicDetailsScreenState
               focusNode: _localityFocusNode,
               enabled: !_locationConfirmed,
               maxLines: 3,
-              decoration: const InputDecoration(
+              onChanged: (_) {
+                if (ListingIssues.active) setState(() {});
+              },
+              decoration: InputDecoration(
                 labelText: "Locality / Complete Address",
                 hintText: "e.g. Flat No 4B, XYZ Apartment, Boring Road",
-                border: OutlineInputBorder(),
+                border: const OutlineInputBorder(),
+                errorText: (ListingIssues.has('locality') && _localityController.text.trim().isEmpty)
+                    ? 'This field is required.'
+                    : null,
               ),
             ),
 

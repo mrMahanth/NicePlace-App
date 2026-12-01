@@ -5,8 +5,18 @@ import '../services/property_service.dart';
 import '../utils/api_error.dart';
 import '../utils/autosaver.dart';
 import '../utils/wizard_exit.dart';
+import '../utils/listing_issues.dart';
 import '../widgets/option_group.dart';
 import 'post_property_attributes_screen.dart';
+import '../widgets/media_manager.dart';
+
+const _roomMediaActions = {
+  'upload': 'upload_room_media',
+  'remove': 'delete_room_media',
+  'reorder': 'reorder_room_media',
+  'cover': 'set_room_cover',
+  'video': 'upload_room_media',
+};
 
 const _leaseStructures = [
   {'code': 'periodic', 'label': 'Periodic payments'},
@@ -179,6 +189,8 @@ class _PostPropertyPricingScreenState extends State<PostPropertyPricingScreen> {
 
   // ---- hotel / hostel rooms
   final List<_RoomType> _roomTypes = [];
+  List<Map<String, dynamic>> _serverRooms = []; // server ke room types (photos ke saath)
+  final Set<int> _openRoomPhotos = {};
 
   Map<String, dynamic>? _catalogType;
   List<String> _bookingCodes = [];
@@ -236,7 +248,14 @@ class _PostPropertyPricingScreenState extends State<PostPropertyPricingScreen> {
   void _touch() {
     if (_loading || _saving) return;
     _autosaver.update(_payload());
+    if (ListingIssues.active && mounted) setState(() {}); // laal error type karte hi hat jaye
   }
+
+  // Submit ke baad jis zaroori (*) box ko bharna baaki hai, wo laal
+  String? _requiredError(String label, TextEditingController c) =>
+      ListingIssues.hasWhere(ListingIssues.isPricing) && label.contains('*') && c.text.trim().isEmpty
+          ? 'This field is required.'
+          : null;
 
   // ------------------------------------------------------------ booking helpers
   _RateBox _rateFor(String code) => _rates.putIfAbsent(code, () => _RateBox(_touch));
@@ -359,6 +378,7 @@ class _PostPropertyPricingScreenState extends State<PostPropertyPricingScreen> {
     if (_mode != 'rooms' || data is! Map) return;
     final server = data['room_types'];
     if (server is! List) return;
+    _serverRooms = _mediaList(server);
     for (final r in _roomTypes) {
       final name = r.name.text.trim();
       Map? s;
@@ -404,16 +424,145 @@ class _PostPropertyPricingScreenState extends State<PostPropertyPricingScreen> {
       for (final t in _roomTypes)
         for (final x in t.rooms) x.number.text.trim().toLowerCase(),
     };
+    final skipped = <String>[];
     setState(() {
       for (var i = 0; i < count; i++) {
         final number = '$prefix${(start + i).toString().padLeft(digits.length, '0')}';
-        if (!existing.contains(number.toLowerCase())) {
+        if (existing.contains(number.toLowerCase())) {
+          skipped.add(number);
+        } else {
           r.rooms.add(_newRoom(number: number));
         }
       }
       r.genFirst.clear();
       r.genCount.clear();
     });
+    if (skipped.isNotEmpty) {
+      ApiError.show(
+        context,
+        skipped.length == count
+            ? 'These room numbers already exist: ${skipped.join(', ')}. No new room was created.'
+            : 'These room numbers already exist and were skipped: ${skipped.join(', ')}.',
+      );
+    }
+  }
+
+  // ------------------------------------------------------------ room photos
+  List<Map<String, dynamic>> _mediaList(dynamic v) =>
+      (v as List<dynamic>? ?? []).whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList();
+
+  Map<String, dynamic>? _serverType(int? id) {
+    if (id == null) return null;
+    for (final r in _serverRooms) {
+      if (r['id'] == id) return r;
+    }
+    return null;
+  }
+
+  List<Map<String, dynamic>> _sharedMedia(int? typeId) => _mediaList(_serverType(typeId)?['media']);
+
+  List<Map<String, dynamic>> _roomMediaOf(int? typeId, int? roomId) {
+    for (final x in (_serverType(typeId)?['rooms'] as List<dynamic>? ?? [])) {
+      if (x is Map && x['id'] == roomId) return _mediaList(x['media']);
+    }
+    return [];
+  }
+
+  Future<void> _refreshRoomMedia() async {
+    final p = await PropertyService.fetchPropertyRaw(widget.propertyId);
+    if (!mounted) return;
+    setState(() => _serverRooms = _mediaList(p['room_types']));
+  }
+
+  bool _isDuplicate(_Room x) {
+    final n = x.number.text.trim().toLowerCase();
+    if (n.isEmpty) return false;
+    var count = 0;
+    for (final t in _roomTypes) {
+      for (final y in t.rooms) {
+        if (y.number.text.trim().toLowerCase() == n) count++;
+      }
+    }
+    return count > 1;
+  }
+
+  Widget _roomRowV2(_RoomType t, _Room x) {
+    final allNumbers = Listenable.merge([
+      for (final rt in _roomTypes)
+        for (final y in rt.rooms) y.number,
+    ]);
+    final photosOpen = x.id != null && _openRoomPhotos.contains(x.id);
+    return Padding(
+      padding: const EdgeInsets.only(top: 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: ListenableBuilder(
+                  listenable: allNumbers,
+                  builder: (context, _) => TextField(
+                    controller: x.number,
+                    decoration: _smallBox('Room number')
+                        .copyWith(errorText: _isDuplicate(x) ? 'Already used' : null),
+                  ),
+                ),
+              ),
+              IconButton(
+                icon: const Icon(Icons.close, size: 18),
+                onPressed: () {
+                  setState(() => t.rooms.remove(x));
+                  _disposeLater([x.number]);
+                },
+              ),
+            ],
+          ),
+          Row(
+            children: [
+              Checkbox(
+                value: x.active,
+                visualDensity: VisualDensity.compact,
+                onChanged: (v) => setState(() => x.active = v ?? true),
+              ),
+              const Text('In use', style: TextStyle(fontSize: 12)),
+              const SizedBox(width: 12),
+              if (x.id != null)
+                TextButton(
+                  onPressed: () => setState(() {
+                    if (!_openRoomPhotos.remove(x.id!)) _openRoomPhotos.add(x.id!);
+                  }),
+                  child: Text(photosOpen ? 'Close photos' : 'Extra photos'),
+                ),
+            ],
+          ),
+          if (photosOpen)
+            Padding(
+              padding: const EdgeInsets.only(left: 8, bottom: 4),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Optional extra photos only of Room ${x.number.text.trim()} (for example if it looks different). '
+                    'Guests see these first, then the common photos of this room type.',
+                    style: const TextStyle(fontSize: 12, color: Colors.black54),
+                  ),
+                  const SizedBox(height: 6),
+                  MediaManager(
+                    basePath: '/properties/${widget.propertyId}',
+                    actions: _roomMediaActions,
+                    media: _roomMediaOf(t.id, x.id),
+                    extraFields: {'room_type_id': t.id, 'room_id': x.id},
+                    onRefresh: _refreshRoomMedia,
+                    onError: (m) => ApiError.show(context, m),
+                    allowVideo: true,
+                  ),
+                ],
+              ),
+            ),
+        ],
+      ),
+    );
   }
 
   Future<void> _pickDate(_Window w, bool isStart) async {
@@ -508,6 +657,7 @@ class _PostPropertyPricingScreenState extends State<PostPropertyPricingScreen> {
         _windows.add(win);
       }
 
+      _serverRooms = _mediaList(p['room_types']);
       _clearRooms();
       for (final r in (p['room_types'] as List<dynamic>? ?? [])) {
         if (r is! Map) continue;
@@ -745,6 +895,7 @@ class _PostPropertyPricingScreenState extends State<PostPropertyPricingScreen> {
     }
     _autosaver.markSaved(payload);
     _applySaved(result['data']);
+    ListingIssues.clearWhere(ListingIssues.isPricing);
     if (!mounted) return;
     Navigator.push(
       context,
@@ -861,7 +1012,8 @@ class _PostPropertyPricingScreenState extends State<PostPropertyPricingScreen> {
           TextField(
             controller: c,
             keyboardType: const TextInputType.numberWithOptions(decimal: true),
-            decoration: InputDecoration(labelText: label, border: const OutlineInputBorder()),
+            decoration: InputDecoration(
+                labelText: label, border: const OutlineInputBorder(), errorText: _requiredError(label, c)),
           ),
           if (neg != null && onNeg != null) _negotiable(neg, onNeg),
         ],
@@ -891,7 +1043,8 @@ class _PostPropertyPricingScreenState extends State<PostPropertyPricingScreen> {
                 child: TextField(
                   controller: c,
                   keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                  decoration: InputDecoration(labelText: label, border: const OutlineInputBorder()),
+                  decoration: InputDecoration(
+                      labelText: label, border: const OutlineInputBorder(), errorText: _requiredError(label, c)),
                 ),
               ),
               const SizedBox(width: 8),
@@ -1121,7 +1274,7 @@ class _PostPropertyPricingScreenState extends State<PostPropertyPricingScreen> {
         alignment: Alignment.centerLeft,
         child: TextButton(onPressed: () => _generateRooms(t), child: const Text('Create rooms')),
       ),
-      for (final x in t.rooms) KeyedSubtree(key: ObjectKey(x), child: _roomRow(t, x)),
+      for (final x in t.rooms) KeyedSubtree(key: ObjectKey(x), child: _roomRowV2(t, x)),
       TextButton.icon(
         onPressed: () => setState(() => t.rooms.add(_newRoom())),
         icon: const Icon(Icons.add, size: 18),
@@ -1129,9 +1282,26 @@ class _PostPropertyPricingScreenState extends State<PostPropertyPricingScreen> {
       ),
       const SizedBox(height: 8),
       const Text(
-        'Photos of the rooms can be added from the website for now. Room photos will be added to the app soon.',
-        style: TextStyle(fontSize: 12, color: Colors.black54),
+        'Common photos and video for all rooms of this type (guests see these when they choose this room type)',
+        style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
       ),
+      const SizedBox(height: 6),
+      if (t.id != null)
+        MediaManager(
+          basePath: '/properties/${widget.propertyId}',
+          actions: _roomMediaActions,
+          media: _sharedMedia(t.id),
+          extraFields: {'room_type_id': t.id},
+          onRefresh: _refreshRoomMedia,
+          onError: (m) => ApiError.show(context, m),
+          allowVideo: true,
+        )
+      else
+        const Text(
+          'Photos can be added after this room type is saved. Fill the name, the "Room only" price and '
+          'at least one room number, then wait for "Saved ✓".',
+          style: TextStyle(fontSize: 12, color: Colors.black54),
+        ),
       CheckboxListTile(
         contentPadding: EdgeInsets.zero,
         controlAffinity: ListTileControlAffinity.leading,
@@ -1184,30 +1354,6 @@ class _PostPropertyPricingScreenState extends State<PostPropertyPricingScreen> {
                 _disposeLater([p.custom, p.price]);
               },
             ),
-        ],
-      ),
-    );
-  }
-
-  Widget _roomRow(_RoomType t, _Room x) {
-    return Padding(
-      padding: const EdgeInsets.only(top: 8),
-      child: Row(
-        children: [
-          Expanded(child: TextField(controller: x.number, decoration: _smallBox('Room number'))),
-          Checkbox(
-            value: x.active,
-            visualDensity: VisualDensity.compact,
-            onChanged: (v) => setState(() => x.active = v ?? true),
-          ),
-          const Text('In use', style: TextStyle(fontSize: 12)),
-          IconButton(
-            icon: const Icon(Icons.close, size: 18),
-            onPressed: () {
-              setState(() => t.rooms.remove(x));
-              _disposeLater([x.number]);
-            },
-          ),
         ],
       ),
     );
@@ -1301,19 +1447,6 @@ class _PostPropertyPricingScreenState extends State<PostPropertyPricingScreen> {
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: children);
   }
 
-  Widget _comingSoon() => Container(
-        margin: const EdgeInsets.only(top: 16),
-        padding: const EdgeInsets.all(12),
-        decoration: BoxDecoration(
-          color: const Color(0xFFFFF8E1),
-          borderRadius: BorderRadius.circular(8),
-        ),
-        child: const Text(
-          'Hotel / hostel rooms, plans and room photos are coming to the app in the next update. '
-          'For now please set them on the website. You can continue to the next steps.',
-          style: TextStyle(fontSize: 13),
-        ),
-      );
 
   AppBar _appBar() => AppBar(
         title: Column(
@@ -1405,6 +1538,7 @@ class _PostPropertyPricingScreenState extends State<PostPropertyPricingScreen> {
                   ),
               ],
             ),
+            IssueBanner(match: ListingIssues.isPricing),
             if (_showChange && _canChange)
               OptionGroup(
                 title: 'Listing for',

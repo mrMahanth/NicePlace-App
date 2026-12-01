@@ -1,8 +1,19 @@
 import 'package:flutter/material.dart';
-import '../services/property_service.dart';
 import '../services/project_service.dart';
+import '../services/property_service.dart';
+import '../utils/api_error.dart';
+import '../utils/wizard_exit.dart';
+import '../widgets/media_manager.dart';
+import 'post_project_bulk_units_screen.dart';
 import 'post_project_description_screen.dart';
-import 'post_project_unit_media_screen.dart';
+
+const _unitMediaActions = {
+  'upload': 'upload_image',
+  'remove': 'delete_image',
+  'reorder': 'reorder_images',
+  'cover': 'set_cover_image',
+  'video': 'add_video',
+};
 
 class PostProjectUnitsSummaryScreen extends StatefulWidget {
   final int projectId;
@@ -10,217 +21,273 @@ class PostProjectUnitsSummaryScreen extends StatefulWidget {
   const PostProjectUnitsSummaryScreen({super.key, required this.projectId});
 
   @override
-  State<PostProjectUnitsSummaryScreen> createState() =>
-      _PostProjectUnitsSummaryScreenState();
+  State<PostProjectUnitsSummaryScreen> createState() => _PostProjectUnitsSummaryScreenState();
 }
 
-class _PostProjectUnitsSummaryScreenState
-    extends State<PostProjectUnitsSummaryScreen> {
+class _PostProjectUnitsSummaryScreenState extends State<PostProjectUnitsSummaryScreen> {
   List<Map<String, dynamic>> _units = [];
-  bool _isLoading = true;
-  String? _loadError;
-  bool _isSubmitting = false;
+  int? _expandedId;
+  bool _loading = true;
+  bool _loadFailed = false;
+  bool _mediaBusy = false;
+  bool _submitting = false;
 
   @override
   void initState() {
     super.initState();
-    _loadUnits();
+    _load();
   }
 
-  Future<void> _loadUnits() async {
-    setState(() {
-      _isLoading = true;
-      _loadError = null;
-    });
+  Future<void> _load() async {
     try {
       final units = await PropertyService.fetchUnitsForProject(widget.projectId);
+      if (!mounted) return;
       setState(() {
         _units = units;
-        _isLoading = false;
+        _loading = false;
+        _loadFailed = false;
       });
-    } catch (e) {
+    } catch (_) {
+      if (!mounted) return;
       setState(() {
-        _loadError = "Could not load units. Please check your internet connection.";
-        _isLoading = false;
+        _loading = false;
+        _loadFailed = true;
       });
     }
   }
 
-  int _photoCount(Map<String, dynamic> unit) {
-    final media = unit['media'] as List<dynamic>? ?? [];
-    return media.where((m) => m['media_type'] == 'image').length;
-  }
+  List<Map<String, dynamic>> _mediaOf(Map<String, dynamic> u) =>
+      (u['media'] as List<dynamic>? ?? []).whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList();
 
-  // NAYA: Ab "Add Photos" seedha upload nahi karta - poora Media screen kholta hai
-  // jahan preview, reorder aur cover-photo set karne ka option bhi hai.
-  Future<void> _openUnitMedia(int unitId, String unitTitle) async {
-    await Navigator.push(
-      context,
-      MaterialPageRoute(
-        builder: (_) => PostProjectUnitMediaScreen(unitId: unitId, unitTitle: unitTitle),
-      ),
-    );
-    await _loadUnits();
-  }
+  int _photoCount(Map<String, dynamic> u) => _mediaOf(u).where((m) => m['media_type'] == 'image').length;
+
+  int get _withoutPhotos => _units.where((u) => _photoCount(u) == 0).length;
 
   Future<void> _submitAll() async {
-    setState(() => _isSubmitting = true);
-
+    setState(() => _submitting = true);
     final result = await ProjectService.bulkSubmitForReview(widget.projectId);
-
-    setState(() => _isSubmitting = false);
-
     if (!mounted) return;
+    setState(() => _submitting = false);
+    if (result['success'] != true) {
+      await ApiError.show(context, result['error'].toString());
+      return;
+    }
+    final data = result['data'] as Map<String, dynamic>;
+    final submitted = (data['submitted_ids'] as List<dynamic>? ?? []).length;
+    final already = data['already_submitted_count'] ?? 0;
+    final skipped = (data['skipped'] as List<dynamic>? ?? []);
 
-    if (result["success"] == true) {
-      final data = result["data"];
-      final submittedIds = (data["submitted_ids"] as List<dynamic>? ?? []);
-      final alreadySubmitted = data["already_submitted_count"] ?? 0;
-      final skipped = (data["skipped"] as List<dynamic>? ?? []);
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Submission result'),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (submitted > 0)
+                Text('✅ $submitted unit(s) submitted for review now.', style: const TextStyle(color: Colors.green)),
+              if (already > 0) Text('ℹ️ $already unit(s) were already submitted earlier.'),
+              if (submitted == 0 && already == 0 && skipped.isEmpty) const Text('Nothing to submit.'),
+              if (skipped.isNotEmpty) ...[
+                const SizedBox(height: 10),
+                Text('${skipped.length} unit(s) were NOT submitted:',
+                    style: const TextStyle(color: Colors.red, fontWeight: FontWeight.bold)),
+                for (final s in skipped)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 4),
+                    child: Text(
+                      '• ${(s['title'] ?? 'Unit #${s['id']}')}: missing ${(s['missing'] as List<dynamic>? ?? []).join(', ')}',
+                      style: const TextStyle(color: Colors.red),
+                    ),
+                  ),
+              ],
+            ],
+          ),
+        ),
+        actions: [ElevatedButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('OK'))],
+      ),
+    );
+    await _load();
+  }
 
-      await showDialog(
+  Future<void> _continue() async {
+    if (_withoutPhotos > 0) {
+      final goOn = await showDialog<bool>(
         context: context,
         builder: (dialogContext) => AlertDialog(
-          title: const Text("Submission Result"),
-          content: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text("✅ ${submittedIds.length} unit(s) submitted for review now."),
-                if (alreadySubmitted > 0)
-                  Text("ℹ️ $alreadySubmitted unit(s) were already submitted earlier."),
-                if (skipped.isNotEmpty) ...[
-                  const SizedBox(height: 8),
-                  const Text("⚠️ Skipped units (missing info):",
-                      style: TextStyle(fontWeight: FontWeight.bold)),
-                  ...skipped.map((s) {
-                    final missing = (s["missing"] as List<dynamic>? ?? []).join(", ");
-                    return Padding(
-                      padding: const EdgeInsets.only(top: 4),
-                      child: Text("• ${s["title"]} — missing: $missing"),
-                    );
-                  }),
-                ],
-              ],
-            ),
+          title: const Text('To finish this project listing'),
+          content: Text(
+            '$_withoutPhotos unit(s) still have no photos.\n\n'
+            '1. Add at least one photo to each unit.\n'
+            '2. Units with a photo can be sent for approval.\n\n'
+            'Everything is already saved. You can add photos later as well.',
           ),
           actions: [
-            ElevatedButton(onPressed: () => Navigator.pop(dialogContext), child: const Text("OK")),
+            TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text('Add Photos')),
+            ElevatedButton(
+              onPressed: () => Navigator.pop(dialogContext, true),
+              child: const Text('Continue to Description'),
+            ),
           ],
         ),
       );
-
-      await _loadUnits();
-    } else {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(result["error"].toString())),
-      );
+      if (goOn != true || !mounted) return;
     }
-  }
-
-  void _continue() {
     Navigator.push(
       context,
-      MaterialPageRoute(
-        builder: (_) => PostProjectDescriptionScreen(projectId: widget.projectId),
-      ),
+      MaterialPageRoute(builder: (_) => PostProjectDescriptionScreen(projectId: widget.projectId)),
     );
+  }
+
+  Future<void> _onExitPressed() async {
+    if (_mediaBusy || _submitting) return;
+    final choice = await WizardExit.askLeaveProject(context);
+    if (choice != null && mounted) WizardExit.toMyProjects(context);
   }
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(title: const Text("Units Summary")),
-      body: _isLoading
-          ? const Center(child: CircularProgressIndicator())
-          : _loadError != null
-              ? Center(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(_loadError!),
-                      const SizedBox(height: 12),
-                      ElevatedButton(onPressed: _loadUnits, child: const Text("Try Again")),
-                    ],
-                  ),
-                )
-              : ListView(
-                  padding: const EdgeInsets.all(16),
+    if (_loading) {
+      return Scaffold(appBar: AppBar(title: const Text('Units Summary')), body: const Center(child: CircularProgressIndicator()));
+    }
+    if (_loadFailed) {
+      return Scaffold(
+        appBar: AppBar(title: const Text('Units Summary')),
+        body: Center(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text('Could not load units. Please check your internet.'),
+              const SizedBox(height: 12),
+              ElevatedButton(
+                onPressed: () {
+                  setState(() {
+                    _loading = true;
+                    _loadFailed = false;
+                  });
+                  _load();
+                },
+                child: const Text('Try Again'),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    final busy = _mediaBusy || _submitting;
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, result) {
+        if (!didPop && !busy) Navigator.pop(context);
+      },
+      child: Scaffold(
+        appBar: AppBar(
+          title: Text('Units (${_units.length})'),
+          actions: [
+            IconButton(icon: const Icon(Icons.close), tooltip: 'Save & exit', onPressed: busy ? null : _onExitPressed),
+          ],
+        ),
+        body: ListView(
+          padding: const EdgeInsets.all(16),
+          children: [
+            const Text(
+              'These units are saved as drafts, nothing is lost. Add photos to each unit now, or come back later from '
+              '"My Projects". Before going live, every unit needs admin approval: "Submit All for Review" sends your '
+              'ready units (title, price, location and at least one photo) to the admin. Units without a photo are skipped.',
+              style: TextStyle(fontSize: 12, color: Colors.black54),
+            ),
+            const SizedBox(height: 12),
+            if (_units.isEmpty) const Padding(padding: EdgeInsets.all(12), child: Text('No units created yet.')),
+            for (final unit in _units)
+              Container(
+                key: ValueKey(unit['id']),
+                margin: const EdgeInsets.only(bottom: 10),
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  border: Border.all(color: _photoCount(unit) == 0 ? Colors.orange : Colors.grey.shade300),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    const Text(
-                      "Review all units before submitting for admin approval. You can manage photos here too.",
-                      style: TextStyle(fontSize: 12, color: Colors.black54),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text('${unit['title'] ?? ''}${_photoCount(unit) == 0 ? ' *' : ''}',
+                              style: const TextStyle(fontWeight: FontWeight.bold)),
+                        ),
+                        TextButton(
+                          onPressed: busy ? null : () => setState(() => _expandedId = _expandedId == unit['id'] ? null : unit['id'] as int),
+                          child: Text(_expandedId == unit['id']
+                              ? 'Close'
+                              : (_photoCount(unit) > 0 ? 'Manage Photos' : 'Add Photos')),
+                        ),
+                      ],
                     ),
-                    const SizedBox(height: 16),
-
-                    if (_units.isEmpty)
-                      const Padding(
-                        padding: EdgeInsets.symmetric(vertical: 12),
-                        child: Text("No units created yet."),
-                      )
-                    else
-                      ..._units.map((unit) {
-                        final unitId = unit['id'];
-                        final unitTitle = unit['title'] ?? '';
-                        final photoCount = _photoCount(unit);
-                        final hasNoPhotos = photoCount == 0;
-
-                        return Card(
-                          child: Padding(
-                            padding: const EdgeInsets.all(8),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(unitTitle, style: const TextStyle(fontWeight: FontWeight.bold)),
-                                const SizedBox(height: 4),
-                                Text("Status: ${unit['status']}"),
-                                Text("$photoCount photo(s)"),
-                                if (hasNoPhotos)
-                                  const Padding(
-                                    padding: EdgeInsets.only(top: 2),
-                                    child: Text(
-                                      "⚠️ Photos are missing, you can upload them later.",
-                                      style: TextStyle(color: Colors.orange, fontSize: 12),
-                                    ),
-                                  ),
-                                const SizedBox(height: 6),
-                                Align(
-                                  alignment: Alignment.centerRight,
-                                  child: OutlinedButton.icon(
-                                    onPressed: () => _openUnitMedia(unitId, unitTitle),
-                                    icon: const Icon(Icons.photo_library_outlined, size: 18),
-                                    label: const Text("Manage Photos"),
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        );
-                      }),
-
-                    const SizedBox(height: 20),
-                    ElevatedButton(
-                      onPressed: (_units.isEmpty || _isSubmitting) ? null : _submitAll,
-                      style: ElevatedButton.styleFrom(padding: const EdgeInsets.all(14)),
-                      child: _isSubmitting
-                          ? const SizedBox(
-                              height: 20, width: 20, child: CircularProgressIndicator(strokeWidth: 2))
-                          : const Text("Submit All for Review"),
+                    Text(
+                      'Status: ${(unit['status'] ?? '').toString().replaceAll('_', ' ')} • ${_photoCount(unit)} photo(s)',
+                      style: const TextStyle(fontSize: 12, color: Colors.black54),
                     ),
-
-                    const SizedBox(height: 16),
-                    ElevatedButton(
-                      onPressed: _continue,
-                      style: ElevatedButton.styleFrom(
-                        padding: const EdgeInsets.all(14),
-                        backgroundColor: Colors.grey.shade300,
-                        foregroundColor: Colors.black,
+                    if (_photoCount(unit) == 0)
+                      const Text('* Photos are missing. You can upload them later as well.',
+                          style: TextStyle(fontSize: 12, color: Colors.orange)),
+                    if (_expandedId == unit['id'])
+                      Padding(
+                        padding: const EdgeInsets.only(top: 10),
+                        child: MediaManager(
+                          basePath: '/properties/${unit['id']}',
+                          actions: _unitMediaActions,
+                          media: _mediaOf(unit),
+                          onRefresh: _load,
+                          onError: (m) => ApiError.show(context, m),
+                          onBusyChange: (b) {
+                            if (mounted) setState(() => _mediaBusy = b);
+                          },
+                        ),
                       ),
-                      child: const Text("Continue to Project Description"),
-                    ),
                   ],
                 ),
+              ),
+            const SizedBox(height: 12),
+            OutlinedButton.icon(
+              onPressed: busy
+                  ? null
+                  : () => Navigator.push(
+                        context,
+                        MaterialPageRoute(builder: (_) => PostProjectBulkUnitsScreen(projectId: widget.projectId)),
+                      ).then((_) => _load()),
+              icon: const Icon(Icons.add),
+              label: const Text('Add More Units'),
+            ),
+            const SizedBox(height: 8),
+            ElevatedButton(
+              onPressed: (busy || _units.isEmpty) ? null : _submitAll,
+              style: ElevatedButton.styleFrom(padding: const EdgeInsets.all(14)),
+              child: _submitting
+                  ? const SizedBox(height: 20, width: 20, child: CircularProgressIndicator(strokeWidth: 2))
+                  : const Text('Submit All for Review'),
+            ),
+            const SizedBox(height: 16),
+            Row(
+              children: [
+                Expanded(child: OutlinedButton(onPressed: busy ? null : () => Navigator.pop(context), child: const Text('Back'))),
+                const SizedBox(width: 12),
+                Expanded(
+                  flex: 2,
+                  child: ElevatedButton(
+                    onPressed: busy ? null : _continue,
+                    style: ElevatedButton.styleFrom(padding: const EdgeInsets.all(14)),
+                    child: const Text('Continue'),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
     );
   }
 }

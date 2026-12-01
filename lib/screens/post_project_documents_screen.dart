@@ -1,7 +1,10 @@
-import 'package:flutter/material.dart';
 import 'package:file_picker/file_picker.dart';
-import '../models/project_document_model.dart';
+import 'package:flutter/material.dart';
+import 'package:url_launcher/url_launcher.dart';
+import '../services/api_service.dart';
 import '../services/project_service.dart';
+import '../utils/api_error.dart';
+import '../utils/wizard_exit.dart';
 import 'post_project_nearby_places_screen.dart';
 
 class PostProjectDocumentsScreen extends StatefulWidget {
@@ -14,221 +17,232 @@ class PostProjectDocumentsScreen extends StatefulWidget {
 }
 
 class _PostProjectDocumentsScreenState extends State<PostProjectDocumentsScreen> {
-  List<ProjectDocumentModel> _documents = [];
-  bool _isLoading = true;
-  String? _loadError;
-  bool _isUploading = false;
+  List<Map<String, dynamic>> _docs = [];
+  String _status = 'draft';
+  bool _loading = true;
+  bool _loadFailed = false;
+  bool _busy = false;
 
-  final TextEditingController _labelController = TextEditingController();
-
-  static const List<String> _suggestedLabels = [
-    "RERA Certificate", "Floor Plan", "NOC", "Builder Approval",
-  ];
+  static const _suggested = ["RERA Certificate", "Floor Plan", "NOC", "Builder Approval"];
 
   @override
   void initState() {
     super.initState();
-    _loadData();
+    _load();
   }
 
-  @override
-  void dispose() {
-    _labelController.dispose();
-    super.dispose();
-  }
+  String _abs(String url) =>
+      url.startsWith('http') ? url : '${ApiService.baseUrl.replaceFirst(RegExp(r'/api/?$'), '')}$url';
 
-  Future<void> _loadData() async {
-    setState(() {
-      _isLoading = true;
-      _loadError = null;
-    });
+  Future<void> _load() async {
     try {
-      final project = await ProjectService.fetchProjectRaw(widget.projectId);
-      final docs = (project['documents'] as List<dynamic>? ?? [])
-          .map((d) => ProjectDocumentModel.fromJson(d))
-          .toList();
+      final p = await ProjectService.fetchProjectRaw(widget.projectId);
+      if (!mounted) return;
       setState(() {
-        _documents = docs;
-        _isLoading = false;
+        _docs = (p['documents'] as List<dynamic>? ?? [])
+            .whereType<Map>()
+            .map((e) => Map<String, dynamic>.from(e))
+            .toList();
+        _status = (p['approval_status'] ?? 'draft').toString();
+        _loading = false;
+        _loadFailed = false;
       });
-    } catch (e) {
+    } catch (_) {
+      if (!mounted) return;
       setState(() {
-        _loadError = "Could not load documents. Please check your internet connection.";
-        _isLoading = false;
+        _loading = false;
+        _loadFailed = true;
       });
     }
   }
 
-  Future<void> _pickLabelAndUpload() async {
-    _labelController.clear();
+  Future<void> _upload() async {
+    final labelController = TextEditingController();
     final label = await showDialog<String>(
       context: context,
-      builder: (dialogContext) {
-        return AlertDialog(
-          title: const Text("Document Label"),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              TextField(
-                controller: _labelController,
-                decoration: const InputDecoration(
-                  hintText: "e.g. RERA Certificate",
-                  border: OutlineInputBorder(),
-                ),
-              ),
-              const SizedBox(height: 10),
-              Wrap(
-                spacing: 6,
-                children: _suggestedLabels.map((l) {
-                  return ActionChip(
-                    label: Text(l, style: const TextStyle(fontSize: 12)),
-                    onPressed: () => _labelController.text = l,
-                  );
-                }).toList(),
-              ),
-            ],
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(dialogContext),
-              child: const Text("Cancel"),
+      builder: (dialogContext) => AlertDialog(
+        title: const Text("Document Label"),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            TextField(
+              controller: labelController,
+              decoration: const InputDecoration(hintText: "e.g. RERA Certificate", border: OutlineInputBorder()),
             ),
-            ElevatedButton(
-              onPressed: () => Navigator.pop(dialogContext, _labelController.text.trim()),
-              child: const Text("Choose File"),
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 6,
+              children: _suggested
+                  .map((l) => ActionChip(
+                        label: Text(l, style: const TextStyle(fontSize: 12)),
+                        onPressed: () => labelController.text = l,
+                      ))
+                  .toList(),
             ),
           ],
-        );
-      },
-    );
-
-    if (label == null || label.isEmpty) return;
-
-    final file = await FilePicker.pickFile();
-    if (file == null || file.path == null) return;
-
-    setState(() => _isUploading = true);
-
-    final result = await ProjectService.uploadDocument(
-      projectId: widget.projectId,
-      label: label,
-      filePath: file.path!,
-    );
-
-    setState(() => _isUploading = false);
-
-    if (!mounted) return;
-
-    if (result["success"] == true) {
-      await _loadData();
-    } else {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text("Upload failed. Please try again.")),
-      );
-    }
-  }
-
-  Future<void> _deleteDocument(ProjectDocumentModel doc) async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: const Text("Delete Document"),
-        content: Text("Delete \"${doc.label}\"?"),
+        ),
         actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext, false),
-            child: const Text("Cancel"),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext, true),
-            child: const Text("Delete"),
+          TextButton(onPressed: () => Navigator.pop(dialogContext), child: const Text("Cancel")),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(dialogContext, labelController.text.trim()),
+            child: const Text("Choose File"),
           ),
         ],
       ),
     );
-
-    if (confirmed != true) return;
-
-    final result = await ProjectService.deleteDocument(
-      projectId: widget.projectId,
-      documentId: doc.id,
-    );
-
-    if (!mounted) return;
-
-    if (result["success"] == true) {
-      setState(() => _documents.removeWhere((d) => d.id == doc.id));
-    } else {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text("Could not delete. Please try again.")),
-      );
+    labelController.dispose();
+    if (label == null || !mounted) return;
+    if (label.isEmpty) {
+      await ApiError.show(context, "Please enter a label for the document.");
+      return;
     }
+    final file = await FilePicker.pickFile();
+    if (file == null || file.path == null || !mounted) return;
+
+    setState(() => _busy = true);
+    final r = await ProjectService.uploadDocument(projectId: widget.projectId, label: label, filePath: file.path!);
+    if (!mounted) return;
+    setState(() => _busy = false);
+    if (r["success"] != true) {
+      await ApiError.show(context, ApiError.fromBody(r["error"]));
+      return;
+    }
+    await _load();
   }
 
-  void _continue() {
-    Navigator.push(
-      context,
-      MaterialPageRoute(
-        builder: (_) => PostProjectNearbyPlacesScreen(projectId: widget.projectId),
+  Future<void> _delete(Map<String, dynamic> doc) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        content: Text("Delete \"${doc['label']}\"?"),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text("Cancel")),
+          ElevatedButton(onPressed: () => Navigator.pop(dialogContext, true), child: const Text("Delete")),
+        ],
       ),
     );
+    if (ok != true || !mounted) return;
+    setState(() => _busy = true);
+    final r = await ProjectService.deleteDocument(projectId: widget.projectId, documentId: doc['id'] as int);
+    if (!mounted) return;
+    setState(() => _busy = false);
+    if (r["success"] != true) {
+      await ApiError.show(context, ApiError.fromBody(r["error"]));
+      return;
+    }
+    await _load();
+  }
+
+  Future<void> _onExitPressed() async {
+    if (_busy) return;
+    final choice = await WizardExit.askLeaveProject(context);
+    if (choice != null && mounted) WizardExit.toMyProjects(context);
   }
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(title: const Text("Project Documents")),
-      body: _isLoading
-          ? const Center(child: CircularProgressIndicator())
-          : _loadError != null
-              ? Center(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(_loadError!),
-                      const SizedBox(height: 12),
-                      ElevatedButton(onPressed: _loadData, child: const Text("Try Again")),
-                    ],
-                  ),
-                )
-              : ListView(
-                  padding: const EdgeInsets.all(16),
-                  children: [
-                    const Text(
-                      "Upload shared documents like RERA Certificate, Floor Plan, or NOC. This step is optional.",
-                      style: TextStyle(fontSize: 12, color: Colors.black54),
-                    ),
-                    const SizedBox(height: 16),
-                    ..._documents.map((doc) {
-                      return Card(
-                        child: ListTile(
-                          leading: const Icon(Icons.description_outlined),
-                          title: Text(doc.label),
-                          trailing: IconButton(
-                            icon: const Icon(Icons.delete_outline, color: Colors.red),
-                            onPressed: () => _deleteDocument(doc),
-                          ),
-                        ),
-                      );
-                    }),
-                    const SizedBox(height: 8),
-                    OutlinedButton.icon(
-                      onPressed: _isUploading ? null : _pickLabelAndUpload,
-                      icon: _isUploading
-                          ? const SizedBox(
-                              height: 16, width: 16, child: CircularProgressIndicator(strokeWidth: 2))
-                          : const Icon(Icons.upload_file),
-                      label: Text(_isUploading ? "Uploading..." : "Upload Document"),
-                    ),
-                    const SizedBox(height: 24),
-                    ElevatedButton(
-                      onPressed: _continue,
-                      style: ElevatedButton.styleFrom(padding: const EdgeInsets.all(14)),
-                      child: const Text("Save & Continue"),
-                    ),
-                  ],
+    if (_loading) {
+      return Scaffold(appBar: AppBar(title: const Text("Project Documents")), body: const Center(child: CircularProgressIndicator()));
+    }
+    if (_loadFailed) {
+      return Scaffold(
+        appBar: AppBar(title: const Text("Project Documents")),
+        body: Center(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text("Could not load documents. Please check your internet."),
+              const SizedBox(height: 12),
+              ElevatedButton(
+                onPressed: () {
+                  setState(() {
+                    _loading = true;
+                    _loadFailed = false;
+                  });
+                  _load();
+                },
+                child: const Text("Try Again"),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, result) {
+        if (!didPop && !_busy) Navigator.pop(context);
+      },
+      child: Scaffold(
+        appBar: AppBar(
+          title: const Text("Project Documents"),
+          actions: [
+            IconButton(icon: const Icon(Icons.close), tooltip: "Save & exit", onPressed: _busy ? null : _onExitPressed),
+          ],
+        ),
+        body: ListView(
+          padding: const EdgeInsets.all(16),
+          children: [
+            const Text(
+              "Upload shared documents like RERA Certificate, Floor Plan or NOC. This step is optional. "
+              "Documents are visible to buyers on the project page.",
+              style: TextStyle(fontSize: 12, color: Colors.black54),
+            ),
+            if (_status == 'approved')
+              const Padding(
+                padding: EdgeInsets.only(top: 8),
+                child: Text(
+                  "This project is live. Adding or removing a document sends it back for admin approval.",
+                  style: TextStyle(fontSize: 12, color: Color(0xFF8A6D00)),
                 ),
+              ),
+            const SizedBox(height: 12),
+            for (final doc in _docs)
+              Card(
+                child: ListTile(
+                  leading: const Icon(Icons.description_outlined),
+                  title: Text((doc['label'] ?? '').toString()),
+                  onTap: () => launchUrl(Uri.parse(_abs((doc['file'] ?? '').toString())),
+                      mode: LaunchMode.externalApplication),
+                  trailing: IconButton(
+                    icon: const Icon(Icons.delete_outline, color: Colors.red),
+                    onPressed: _busy ? null : () => _delete(doc),
+                  ),
+                ),
+              ),
+            const SizedBox(height: 8),
+            OutlinedButton.icon(
+              onPressed: _busy ? null : _upload,
+              icon: _busy
+                  ? const SizedBox(height: 16, width: 16, child: CircularProgressIndicator(strokeWidth: 2))
+                  : const Icon(Icons.upload_file),
+              label: Text(_busy ? "Working..." : "Upload Document"),
+            ),
+            const SizedBox(height: 24),
+            Row(
+              children: [
+                Expanded(child: OutlinedButton(onPressed: _busy ? null : () => Navigator.pop(context), child: const Text("Back"))),
+                const SizedBox(width: 12),
+                Expanded(
+                  flex: 2,
+                  child: ElevatedButton(
+                    onPressed: _busy
+                        ? null
+                        : () => Navigator.push(
+                              context,
+                              MaterialPageRoute(builder: (_) => PostProjectNearbyPlacesScreen(projectId: widget.projectId)),
+                            ),
+                    style: ElevatedButton.styleFrom(padding: const EdgeInsets.all(14)),
+                    child: const Text("Save & Continue"),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
     );
   }
 }

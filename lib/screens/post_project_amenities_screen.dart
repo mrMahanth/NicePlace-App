@@ -1,7 +1,12 @@
+import 'dart:convert';
 import 'package:flutter/material.dart';
-import '../models/attribute_definition_model.dart';
-import '../services/property_type_service.dart';
+import '../services/api_service.dart';
+import '../services/project_patch_service.dart';
 import '../services/project_service.dart';
+import '../utils/api_error.dart';
+import '../utils/autosaver.dart';
+import '../utils/wizard_exit.dart';
+import '../widgets/attribute_fields.dart';
 import 'post_project_documents_screen.dart';
 
 class PostProjectAmenitiesScreen extends StatefulWidget {
@@ -10,259 +15,203 @@ class PostProjectAmenitiesScreen extends StatefulWidget {
   const PostProjectAmenitiesScreen({super.key, required this.projectId});
 
   @override
-  State<PostProjectAmenitiesScreen> createState() =>
-      _PostProjectAmenitiesScreenState();
+  State<PostProjectAmenitiesScreen> createState() => _PostProjectAmenitiesScreenState();
 }
 
 class _PostProjectAmenitiesScreenState extends State<PostProjectAmenitiesScreen> {
-  bool _isLoading = true;
-  String? _loadError;
-  List<AttributeDefinitionModel> _attributes = [];
+  bool _loading = true;
+  bool _loadFailed = false;
+  bool _saving = false;
+  AttributeFormController? _form;
 
-  final Map<int, dynamic> _values = {};
-  bool _isSaving = false;
+  late final Autosaver _autosaver = Autosaver(
+    save: () => ProjectPatchService.patchOrThrow(widget.projectId, {'attributes': _form!.values()}),
+  );
 
   @override
   void initState() {
     super.initState();
-    _loadData();
+    _load();
   }
 
-  Future<void> _loadData() async {
-    setState(() {
-      _isLoading = true;
-      _loadError = null;
-    });
+  @override
+  void dispose() {
+    _autosaver.dispose();
+    _form?.dispose();
+    super.dispose();
+  }
+
+  void _touch() {
+    if (_loading || _saving || _form == null) return;
+    _autosaver.update({'attributes': _form!.values()});
+  }
+
+  Future<void> _load() async {
+    _loading = true;
     try {
-      final project = await ProjectService.fetchProjectRaw(widget.projectId);
-      final propertyTypeId = project['property_type_pk'];
-      final listingType = project['listing_type'] ?? 'rent';
+      final p = await ProjectService.fetchProjectRaw(widget.projectId);
+      final res = await ApiService.getWithRetry(
+          Uri.parse('${ApiService.baseUrl}/attribute-definitions/?property_type=${p['property_type_pk']}'));
+      if (res.statusCode != 200) throw Exception('attributes');
+      // Common amenities: file wali nahi, aur sirf-unit wali nahi
+      final defs = (jsonDecode(res.body) as List<dynamic>)
+          .whereType<Map>()
+          .map((e) => Map<String, dynamic>.from(e))
+          .where((d) => d['attribute_type'] != 'file') // website jaisa: sab non-file attributes
+          .toList();
+      defs.sort((a, b) => ((a['display_order'] ?? 0) as num).compareTo((b['display_order'] ?? 0) as num));
 
-      final allAttributes =
-          await PropertyTypeService.fetchAttributeDefinitions(propertyTypeId);
-
-      // File-type attributes yahan support nahi hain (sirf per-unit level pe) -
-      // aur listing_type ke hisaab se applicable filter bhi karte hain.
-      final filtered = allAttributes.where((a) {
-        final applicable = a.applicableTo == 'all' || a.applicableTo == listingType;
-        return applicable && a.attributeType != 'file';
-      }).toList();
-
-      final existingValues = project['attribute_values'] as List<dynamic>? ?? [];
-
+      _form?.dispose();
+      _form = AttributeFormController(defs: defs, onChanged: _touch);
+      _form!.load(p['attribute_values'] as List<dynamic>? ?? []);
+      _autosaver.setEnabled(true);
+      _autosaver.resetBaseline();
+      if (!mounted) return;
       setState(() {
-        _attributes = filtered;
-        for (final attr in filtered) {
-          final existing = existingValues.firstWhere(
-            (v) => v['attribute_definition'] == attr.id,
-            orElse: () => null,
-          );
-          if (existing != null && existing['value'] != null && existing['value'] != '') {
-            if (attr.attributeType == 'checkbox') {
-              _values[attr.id] =
-                  (existing['value'] as String).split(',').map((e) => e.trim()).toSet();
-            } else {
-              _values[attr.id] = existing['value'];
-            }
-          }
-        }
-        _isLoading = false;
+        _loading = false;
+        _loadFailed = false;
       });
-    } catch (e) {
+    } catch (_) {
+      if (!mounted) return;
       setState(() {
-        _loadError = "Could not load amenities. Please check your internet connection.";
-        _isLoading = false;
+        _loading = false;
+        _loadFailed = true;
       });
     }
   }
 
-  Future<void> _saveAndContinue() async {
-    setState(() => _isSaving = true);
-
-    final Map<String, String> payload = {};
-    for (final attr in _attributes) {
-      final value = _values[attr.id];
-      if (value == null) continue;
-
-      if (attr.attributeType == 'checkbox') {
-        final selectedSet = value as Set<String>;
-        if (selectedSet.isEmpty) continue;
-        payload[attr.id.toString()] = selectedSet.join(', ');
-      } else {
-        final stringValue = value.toString().trim();
-        if (stringValue.isEmpty) continue;
-        payload[attr.id.toString()] = stringValue;
-      }
+  Future<bool> _save() async {
+    final values = _form?.values() ?? {};
+    final r = await ProjectPatchService.patch(widget.projectId, {'attributes': values});
+    if (r['success'] != true) {
+      if (mounted) await ApiError.show(context, ApiError.fromBody(r['error']));
+      return false;
     }
+    _autosaver.markSaved({'attributes': values});
+    return true;
+  }
 
-    final result = await ProjectService.updateAmenities(
-      projectId: widget.projectId,
-      attributes: payload,
-    );
-
-    setState(() => _isSaving = false);
-
+  Future<void> _goNext() async {
+    FocusScope.of(context).unfocus();
+    setState(() => _saving = true);
+    final ok = await _save();
     if (!mounted) return;
-
-    if (result["success"] == true) {
-      Navigator.push(
-        context,
-        MaterialPageRoute(
-          builder: (_) => PostProjectDocumentsScreen(projectId: widget.projectId),
-        ),
-      );
-    } else {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text("Could not save. Please try again.")),
-      );
-    }
+    setState(() => _saving = false);
+    if (!ok) return;
+    Navigator.push(
+      context,
+      MaterialPageRoute(builder: (_) => PostProjectDocumentsScreen(projectId: widget.projectId)),
+    );
   }
 
-  Widget _buildAttributeField(AttributeDefinitionModel attr) {
-    switch (attr.attributeType) {
-      case 'textbox':
-        return TextFormField(
-          initialValue: _values[attr.id] ?? '',
-          decoration: InputDecoration(
-            labelText: attr.attributeName,
-            border: const OutlineInputBorder(),
-          ),
-          onChanged: (val) => _values[attr.id] = val,
-        );
+  Future<void> _goBack() async {
+    if (_saving) return;
+    FocusScope.of(context).unfocus();
+    setState(() => _saving = true);
+    final ok = await _save();
+    if (!mounted) return;
+    setState(() => _saving = false);
+    if (ok) Navigator.pop(context);
+  }
 
-      case 'textarea':
-        return TextFormField(
-          initialValue: _values[attr.id] ?? '',
-          maxLines: 3,
-          decoration: InputDecoration(
-            labelText: attr.attributeName,
-            border: const OutlineInputBorder(),
-          ),
-          onChanged: (val) => _values[attr.id] = val,
-        );
-
-      case 'number':
-        return TextFormField(
-          initialValue: _values[attr.id] ?? '',
-          keyboardType: const TextInputType.numberWithOptions(decimal: true),
-          decoration: InputDecoration(
-            labelText: attr.attributeName,
-            suffixText: attr.unitLabel.isNotEmpty ? attr.unitLabel : null,
-            border: const OutlineInputBorder(),
-          ),
-          onChanged: (val) => _values[attr.id] = val,
-        );
-
-      case 'dropdown':
-        return DropdownButtonFormField<String>(
-          value: (_values[attr.id] as String?)?.isNotEmpty == true ? _values[attr.id] : null,
-          decoration: InputDecoration(
-            labelText: attr.attributeName,
-            border: const OutlineInputBorder(),
-          ),
-          items: attr.options
-              .map((opt) => DropdownMenuItem(value: opt, child: Text(opt)))
-              .toList(),
-          onChanged: (val) => setState(() => _values[attr.id] = val),
-        );
-
-      case 'radio':
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(attr.attributeName, style: const TextStyle(fontWeight: FontWeight.w500)),
-            ...attr.options.map((opt) {
-              return RadioListTile<String>(
-                dense: true,
-                contentPadding: EdgeInsets.zero,
-                title: Text(opt),
-                value: opt,
-                groupValue: _values[attr.id] as String?,
-                onChanged: (val) => setState(() => _values[attr.id] = val),
-              );
-            }),
-          ],
-        );
-
-      case 'checkbox':
-        final selected = (_values[attr.id] as Set<String>?) ?? <String>{};
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(attr.attributeName, style: const TextStyle(fontWeight: FontWeight.w500)),
-            Wrap(
-              spacing: 8,
-              children: attr.options.map((opt) {
-                final isSelected = selected.contains(opt);
-                return FilterChip(
-                  label: Text(opt),
-                  selected: isSelected,
-                  onSelected: (checked) {
-                    setState(() {
-                      final updated = Set<String>.from(selected);
-                      if (checked) {
-                        updated.add(opt);
-                      } else {
-                        updated.remove(opt);
-                      }
-                      _values[attr.id] = updated;
-                    });
-                  },
-                );
-              }).toList(),
-            ),
-          ],
-        );
-
-      default:
-        return const SizedBox.shrink();
-    }
+  Future<void> _onExitPressed() async {
+    if (_saving) return;
+    final choice = await WizardExit.askLeaveProject(context);
+    if (choice == null || !mounted) return;
+    setState(() => _saving = true);
+    final ok = await _save();
+    if (!mounted) return;
+    setState(() => _saving = false);
+    if (ok) WizardExit.toMyProjects(context);
   }
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(title: const Text("Common Amenities")),
-      body: _isLoading
-          ? const Center(child: CircularProgressIndicator())
-          : _loadError != null
-              ? Center(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(_loadError!),
-                      const SizedBox(height: 12),
-                      ElevatedButton(onPressed: _loadData, child: const Text("Try Again")),
-                    ],
+    if (_loading) {
+      return Scaffold(appBar: AppBar(title: const Text("Common Amenities")), body: const Center(child: CircularProgressIndicator()));
+    }
+    if (_loadFailed) {
+      return Scaffold(
+        appBar: AppBar(title: const Text("Common Amenities")),
+        body: Center(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text("Could not load amenities. Please check your internet."),
+              const SizedBox(height: 12),
+              ElevatedButton(
+                onPressed: () {
+                  setState(() {
+                    _loading = true;
+                    _loadFailed = false;
+                  });
+                  _load();
+                },
+                child: const Text("Try Again"),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+    if (!_saving) _autosaver.update({'attributes': _form!.values()});
+
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, result) {
+        if (!didPop) _goBack();
+      },
+      child: Scaffold(
+        appBar: AppBar(
+          title: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text("Common Amenities"),
+              ValueListenableBuilder<String>(
+                valueListenable: _autosaver.label,
+                builder: (context, text, _) => text.isEmpty
+                    ? const SizedBox.shrink()
+                    : Text(text, style: const TextStyle(fontSize: 11, fontWeight: FontWeight.normal)),
+              ),
+            ],
+          ),
+          actions: [
+            IconButton(icon: const Icon(Icons.close), tooltip: "Save & exit", onPressed: _saving ? null : _onExitPressed),
+          ],
+        ),
+        body: ListView(
+          padding: const EdgeInsets.all(16),
+          children: [
+            const Text(
+              "Select the amenities / facilities that are available for ALL units. "
+              "You can add special facilities for individual units later.",
+              style: TextStyle(fontSize: 12, color: Colors.black54),
+            ),
+            const SizedBox(height: 16),
+            if (_form!.defs.isEmpty)
+              const Text("No common amenities for this property type. You can continue.")
+            else
+              AttributeFields(form: _form!),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                Expanded(child: OutlinedButton(onPressed: _saving ? null : _goBack, child: const Text("Back"))),
+                const SizedBox(width: 12),
+                Expanded(
+                  flex: 2,
+                  child: ElevatedButton(
+                    onPressed: _saving ? null : _goNext,
+                    style: ElevatedButton.styleFrom(padding: const EdgeInsets.all(14)),
+                    child: _saving
+                        ? const SizedBox(height: 20, width: 20, child: CircularProgressIndicator(strokeWidth: 2))
+                        : const Text("Save & Continue"),
                   ),
-                )
-              : ListView(
-                  padding: const EdgeInsets.all(16),
-                  children: [
-                    const Text(
-                      "Fill in anything that applies to ALL units in this project. "
-                      "Each unit can still fill in whatever is left blank here individually.",
-                      style: TextStyle(fontSize: 12, color: Colors.black54),
-                    ),
-                    const SizedBox(height: 16),
-                    if (_attributes.isEmpty)
-                      const Text("No common attributes available for this property type.")
-                    else
-                      for (final attr in _attributes) ...[
-                        _buildAttributeField(attr),
-                        const SizedBox(height: 16),
-                      ],
-                    const SizedBox(height: 8),
-                    ElevatedButton(
-                      onPressed: _isSaving ? null : _saveAndContinue,
-                      style: ElevatedButton.styleFrom(padding: const EdgeInsets.all(14)),
-                      child: _isSaving
-                          ? const SizedBox(
-                              height: 20, width: 20, child: CircularProgressIndicator(strokeWidth: 2))
-                          : const Text("Save & Continue"),
-                    ),
-                  ],
                 ),
+              ],
+            ),
+          ],
+        ),
+      ),
     );
   }
 }

@@ -1,12 +1,18 @@
+import 'dart:convert';
 import 'package:flutter/material.dart';
-import '../models/unit_draft_model.dart';
-import '../models/attribute_definition_model.dart';
+import '../models/unit_row.dart';
+import '../services/api_service.dart';
+import '../services/catalog_service.dart';
+import '../services/listing_patch_service.dart';
 import '../services/project_service.dart';
+import '../services/project_units_service.dart';
 import '../services/property_service.dart';
-import '../services/property_type_service.dart';
-import '../utils/number_utils.dart';
-import 'post_project_unit_edit_screen.dart';
+import '../services/unit_row_store.dart';
+import '../utils/api_error.dart';
+import '../utils/wizard_exit.dart';
+import '../widgets/option_group.dart';
 import 'post_project_media_screen.dart';
+import 'post_project_unit_edit_screen.dart';
 
 class PostProjectBulkUnitsScreen extends StatefulWidget {
   final int projectId;
@@ -18,518 +24,512 @@ class PostProjectBulkUnitsScreen extends StatefulWidget {
 }
 
 class _PostProjectBulkUnitsScreenState extends State<PostProjectBulkUnitsScreen> {
-  // ---------- Project info (listing type, starting price, property type) ----------
-  String? _projectInfoError;
-  int? _propertyTypeId;
-  String _projectListingType = 'rent';
-  Map<int, String> _commonAttributeValues = {};
+  String _projectName = '';
+  String _purpose = 'rent';
+  String _projectUnit = 'per_month';
+  List<Map<String, dynamic>> _defs = [];
+  Map<int, Set<String>> _disabled = {};
+  Map<String, dynamic>? _type;
 
-  // ---------- Existing units ----------
-  bool _isLoadingUnits = true;
-  String? _unitsError;
-  List<Map<String, dynamic>> _existingUnits = [];
+  List<UnitRow> _existing = [];
+  List<UnitRow> _fresh = [];
+  List<String> _defaultSub = [];
+  List<String> _defaultSuit = [];
 
-  // ---------- Attributes (lazy - sirf jab Add/Edit/Duplicate ho tab load hote hain) ----------
-  List<AttributeDefinitionModel>? _attributeDefinitions; // null = abhi tak load nahi hue
-  bool _isLoadingAttributes = false;
-
-  final List<UnitDraft> _draftUnits = [];
-
-  // ---------- Batch creation ----------
-  bool _isCreatingUnits = false;
-  String? _creationProgressText;
+  bool _loading = true;
+  bool _loadFailed = false;
+  bool _busy = false;
+  bool _checked = false; // Save dabane ke baad errors dikhane ke liye
+  int? _errorIndex; // server ne "Row N" bola
+  String _requestId = '';
 
   @override
   void initState() {
     super.initState();
-    _loadProjectInfo();
-    _loadUnits();
+    _load();
   }
 
-  Future<void> _loadProjectInfo() async {
-    setState(() => _projectInfoError = null);
-    try {
-      final project = await ProjectService.fetchProjectRaw(widget.projectId);
-      final propertyTypeId = project['property_type_pk'];
-      final listingType = project['listing_type'] ?? 'rent';
+  // ------------------------------------------------------------ catalog se
+  Map<String, dynamic>? _sub(String key) => _type?[key] is Map ? Map<String, dynamic>.from(_type![key]) : null;
 
-      final projectAttrValues = project['attribute_values'] as List<dynamic>? ?? [];
-      final Map<int, String> commonValues = {};
-      for (final av in projectAttrValues) {
-        final value = av['value'];
-        if (value != null && value.toString().isNotEmpty) {
-          commonValues[av['attribute_definition']] = value.toString();
-        }
-      }
-
-      setState(() {
-        _propertyTypeId = propertyTypeId;
-        _projectListingType = listingType;
-        _commonAttributeValues = commonValues;
-      });
-    } catch (e) {
-      setState(() => _projectInfoError = "Could not load project info.");
-    }
+  List<Map<String, dynamic>> get _subTypes {
+    final c = _sub('sub_types');
+    if (c == null || c['mode'] == 'none') return [];
+    return CatalogService.activeOptions(c['options']);
   }
 
-  Future<void> _loadUnits() async {
-    setState(() {
-      _isLoadingUnits = true;
-      _unitsError = null;
-    });
+  bool get _subMulti => _sub('sub_types')?['mode'] == 'multi';
+  String get _subLabel => (_sub('sub_types')?['label'] ?? 'Type').toString();
+
+  List<Map<String, dynamic>> get _suitable {
+    final c = _sub('suitable_for');
+    if (c == null || c['show'] == false) return [];
+    return CatalogService.activeOptions(c['options']);
+  }
+
+  bool get _suitMulti => !(_sub('suitable_for')?['multi'] == false);
+
+  // ------------------------------------------------------------ load
+  Future<void> _load() async {
+    _loading = true;
     try {
+      final p = await ProjectService.fetchProjectRaw(widget.projectId);
+      final catalog = await CatalogService.fetch();
+      final res = await ApiService.getWithRetry(
+          Uri.parse('${ApiService.baseUrl}/attribute-definitions/?property_type=${p['property_type_pk']}'));
+      if (res.statusCode != 200) throw Exception('attributes');
       final units = await PropertyService.fetchUnitsForProject(widget.projectId);
-      setState(() {
-        _existingUnits = units;
-        _isLoadingUnits = false;
-      });
-    } catch (e) {
-      setState(() {
-        _unitsError = "Could not load units.";
-        _isLoadingUnits = false;
-      });
-    }
-  }
 
-  // Attributes sirf pehli baar Add/Edit/Duplicate pe load hote hain, phir cache ho jaate hain
-  Future<List<AttributeDefinitionModel>?> _ensureAttributesLoaded() async {
-    if (_attributeDefinitions != null) return _attributeDefinitions;
-    if (_propertyTypeId == null) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text("Project info not loaded yet. Please wait or retry above.")),
-      );
-      return null;
-    }
+      final purpose = (p['listing_type'] ?? 'rent').toString() == 'sale' ? 'sale' : 'rent';
+      final su = (p['starting_price_unit'] ?? '').toString();
 
-    setState(() => _isLoadingAttributes = true);
-    try {
-      final allAttrs = await PropertyTypeService.fetchAttributeDefinitions(_propertyTypeId!);
-      final filtered = allAttrs.where((a) {
-        final applicable = a.applicableTo == 'all' || a.applicableTo == _projectListingType;
-        return applicable && a.attributeType != 'file';
-      }).toList();
-      setState(() {
-        _attributeDefinitions = filtered;
-        _isLoadingAttributes = false;
-      });
-      return filtered;
-    } catch (e) {
-      setState(() => _isLoadingAttributes = false);
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text("Could not load amenities. Please try again.")),
-        );
+      Map<String, dynamic>? type;
+      for (final t in (catalog['property_types'] as List<dynamic>? ?? [])) {
+        if (t is Map && t['id'] == p['property_type_pk']) type = Map<String, dynamic>.from(t);
       }
-      return null;
-    }
-  }
 
-  List<int> get _checkboxAttributeIds =>
-      (_attributeDefinitions ?? []).where((a) => a.attributeType == 'checkbox').map((a) => a.id).toList();
+      final defs = (jsonDecode(res.body) as List<dynamic>)
+          .whereType<Map>()
+          .map((e) => Map<String, dynamic>.from(e))
+          .where((d) =>
+              d['attribute_type'] != 'file' &&
+              d['scope'] != 'project' &&
+              (d['applicable_to'] == 'all' || d['applicable_to'] == purpose))
+          .toList();
+      defs.sort((a, b) => ((a['display_order'] ?? 0) as num).compareTo((b['display_order'] ?? 0) as num));
 
-  // NAYA: Unit Add/Edit screen se wapas aane ke baad project-listing-type dobara sync karte hain -
-  // kyunki listing type ab wahin se (dropdown ke through) badli ja sakti hai.
-  Future<bool> _syncAfterUnitEditReturn() async {
-    final oldType = _projectListingType;
-    await _loadProjectInfo();
-    final typeChanged = _projectListingType != oldType;
-    if (typeChanged) {
-      setState(() {
-        _draftUnits.clear();
-        _attributeDefinitions = null;
-      });
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              "Listing type was changed to ${_projectListingType == 'rent' ? 'Rent' : 'Sale'}. New units list was cleared.",
-            ),
-          ),
-        );
-      }
-    }
-    return typeChanged;
-  }
-
-  bool _blockIfUnitsStillLoading() {
-    if (_isLoadingUnits) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text("Please wait, loading existing units...")),
-      );
-      return true;
-    }
-    return false;
-  }
-
-  Future<void> _addNewUnit() async {
-    if (_blockIfUnitsStillLoading()) return;
-    final attrs = await _ensureAttributesLoaded();
-    if (attrs == null || !mounted) return;
-
-    final result = await Navigator.push<UnitDraft>(
-      context,
-      MaterialPageRoute(
-        builder: (_) => PostProjectUnitEditScreen(
-          projectId: widget.projectId,
-          propertyTypeId: _propertyTypeId!,
-          initialDraft: UnitDraft(listingType: _projectListingType),
-          attributeDefinitions: attrs,
-          initialListingType: _projectListingType,
-          existingUnitsCount: _existingUnits.length,
-          draftUnitsCount: _draftUnits.length,
-          commonAttributeValues: _commonAttributeValues,
-        ),
-      ),
-    );
-    await _syncAfterUnitEditReturn();
-    if (result != null) setState(() => _draftUnits.add(result));
-  }
-
-  Future<void> _editDraftUnit(int index) async {
-    if (_blockIfUnitsStillLoading()) return;
-    final attrs = await _ensureAttributesLoaded();
-    if (attrs == null || !mounted) return;
-
-    final result = await Navigator.push<UnitDraft>(
-      context,
-      MaterialPageRoute(
-        builder: (_) => PostProjectUnitEditScreen(
-          projectId: widget.projectId,
-          propertyTypeId: _propertyTypeId!,
-          initialDraft: _draftUnits[index],
-          attributeDefinitions: attrs,
-          initialListingType: _projectListingType,
-          existingUnitsCount: _existingUnits.length,
-          draftUnitsCount: _draftUnits.length,
-          commonAttributeValues: _commonAttributeValues,
-        ),
-      ),
-    );
-    final typeChanged = await _syncAfterUnitEditReturn();
-    if (result != null) {
-      setState(() {
-        if (typeChanged || index >= _draftUnits.length) {
-          _draftUnits.add(result);
-        } else {
-          _draftUnits[index] = result;
+      // Project ke common amenities: unit mein wo options band (disabled) dikhte hain
+      final byId = {for (final d in defs) d['id'] as int: d};
+      final disabled = <int, Set<String>>{};
+      for (final av in (p['attribute_values'] as List<dynamic>? ?? [])) {
+        if (av is! Map) continue;
+        final id = av['attribute_definition'];
+        final d = byId[id];
+        final value = (av['value'] ?? '').toString();
+        if (d == null || value.isEmpty) continue;
+        final t = d['attribute_type'];
+        if (t == 'checkbox') {
+          disabled[id] = value.split(',').map((e) => e.trim()).where((e) => e.isNotEmpty).toSet();
+        } else if (t == 'radio' || t == 'dropdown') {
+          disabled[id] = {value};
         }
+      }
+
+      final saved = await UnitRowStore.load(widget.projectId);
+      for (final r in saved) {
+        r.purpose = purpose; // project ka purpose hi sahi
+      }
+
+      _projectName = (p['name'] ?? '').toString();
+      _purpose = purpose;
+      _projectUnit = ['per_day', 'per_month', 'per_year'].contains(su) ? su : 'per_month';
+      _type = type;
+      _defs = defs;
+      _disabled = disabled;
+      _existing = units.map(UnitRow.fromProperty).toList();
+      _fresh = saved;
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _loadFailed = false;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _loadFailed = true;
       });
     }
   }
 
-  Future<void> _duplicateDraftUnit(int index) async {
-    if (_blockIfUnitsStillLoading()) return;
-    final attrs = await _ensureAttributesLoaded();
-    if (attrs == null || !mounted) return;
+  void _freshChanged() {
+    _requestId = '';
+    _errorIndex = null;
+    UnitRowStore.save(widget.projectId, _fresh);
+  }
 
-    final duplicated = _draftUnits[index].duplicate();
-    final result = await Navigator.push<UnitDraft>(
+  String get _defaultPriceUnit => _purpose == 'rent' ? _projectUnit : 'per_sqft';
+
+  List<String> _next(List<String> cur, String code, bool multi) =>
+      multi ? (cur.contains(code) ? cur.where((c) => c != code).toList() : [...cur, code]) : [code];
+
+  void _pickDefault(bool isSub, String code) {
+    setState(() {
+      if (isSub) {
+        _defaultSub = _next(_defaultSub, code, _subMulti);
+        for (final r in _fresh) {
+          r.subTypeCodes = [..._defaultSub];
+        }
+      } else {
+        _defaultSuit = _next(_defaultSuit, code, _suitMulti);
+        for (final r in _fresh) {
+          r.suitableForCodes = [..._defaultSuit];
+        }
+      }
+      _freshChanged();
+    });
+  }
+
+  // ------------------------------------------------------------ editor
+  Future<UnitRow?> _openEditor(UnitRow row) {
+    return Navigator.push<UnitRow>(
       context,
       MaterialPageRoute(
         builder: (_) => PostProjectUnitEditScreen(
-          projectId: widget.projectId,
-          propertyTypeId: _propertyTypeId!,
-          initialDraft: duplicated,
-          attributeDefinitions: attrs,
-          initialListingType: _projectListingType,
-          existingUnitsCount: _existingUnits.length,
-          draftUnitsCount: _draftUnits.length,
-          commonAttributeValues: _commonAttributeValues,
+          row: row,
+          projectName: _projectName,
+          defs: _defs,
+          disabled: _disabled,
+          subTypes: _subTypes,
+          subLabel: _subLabel,
+          subMulti: _subMulti,
+          suitable: _suitable,
+          suitMulti: _suitMulti,
         ),
       ),
     );
-    await _syncAfterUnitEditReturn();
-    if (result != null) setState(() => _draftUnits.add(result));
   }
 
-  void _deleteDraftUnit(int index) {
-    setState(() => _draftUnits.removeAt(index));
+  Future<void> _addNew([UnitRow? template]) async {
+    final row = template ??
+        UnitRow(
+          purpose: _purpose,
+          priceUnit: _defaultPriceUnit,
+          subTypeCodes: [..._defaultSub],
+          suitableForCodes: [..._defaultSuit],
+        );
+    if (template != null) {
+      if (row.subTypeCodes.isEmpty) row.subTypeCodes = [..._defaultSub];
+      if (row.suitableForCodes.isEmpty) row.suitableForCodes = [..._defaultSuit];
+    }
+    final result = await _openEditor(row);
+    if (result == null || !mounted) return;
+    setState(() {
+      _fresh.add(result);
+      _freshChanged();
+    });
   }
 
-  Future<void> _duplicateExistingUnit(Map<String, dynamic> unit) async {
-    if (_blockIfUnitsStillLoading()) return;
-    final attrs = await _ensureAttributesLoaded();
-    if (attrs == null || !mounted) return;
-
-    final draft = UnitDraft.fromExistingUnitJson(unit, _checkboxAttributeIds);
-    final result = await Navigator.push<UnitDraft>(
-      context,
-      MaterialPageRoute(
-        builder: (_) => PostProjectUnitEditScreen(
-          projectId: widget.projectId,
-          propertyTypeId: _propertyTypeId!,
-          initialDraft: draft,
-          attributeDefinitions: attrs,
-          initialListingType: _projectListingType,
-          existingUnitsCount: _existingUnits.length,
-          draftUnitsCount: _draftUnits.length,
-          commonAttributeValues: _commonAttributeValues,
-        ),
-      ),
-    );
-    await _syncAfterUnitEditReturn();
-    if (result != null) setState(() => _draftUnits.add(result));
+  Future<void> _editFresh(int index) async {
+    final result = await _openEditor(_fresh[index]);
+    if (!mounted) return;
+    setState(() {
+      if (result != null) _fresh[index] = result;
+      _freshChanged();
+    });
   }
 
-  Future<void> _deleteExistingUnit(Map<String, dynamic> unit) async {
-    final confirmed = await showDialog<bool>(
+  Future<void> _editExisting(int index) async {
+    final row = _existing[index];
+    if (row.status == 'under_review') {
+      await ApiError.show(
+        context,
+        'This unit is under review, so it cannot be edited right now. You can change it after the admin decides, '
+        'or take it back from review in My Properties.',
+      );
+      return;
+    }
+    final result = await _openEditor(row);
+    if (result != null && mounted) setState(() => _existing[index] = result);
+  }
+
+  void _deleteFresh(int index) {
+    setState(() {
+      _fresh.removeAt(index);
+      _freshChanged();
+    });
+  }
+
+  Future<void> _deleteExisting(int index) async {
+    final row = _existing[index];
+    final ok = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
-        title: const Text("Delete Unit"),
-        content: Text("Delete \"${unit['title']}\"? This cannot be undone."),
+        content: Text('Delete "${row.title}"? This unit will be removed from your project.'),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text("Cancel")),
-          TextButton(onPressed: () => Navigator.pop(dialogContext, true), child: const Text("Delete")),
+          TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text('Cancel')),
+          ElevatedButton(onPressed: () => Navigator.pop(dialogContext, true), child: const Text('Delete')),
         ],
       ),
     );
-    if (confirmed != true) return;
-
-    final result = await PropertyService.deleteProperty(unit['id']);
+    if (ok != true || !mounted) return;
+    setState(() => _busy = true);
+    final result = await PropertyService.deleteProperty(row.existingId!);
     if (!mounted) return;
-
-    if (result["success"] == true) {
-      setState(() => _existingUnits.removeWhere((u) => u['id'] == unit['id']));
-    } else {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text("Could not delete unit. Please try again.")),
-      );
-    }
-  }
-
-  // ---------- Batch-wise creation (5-5 units) ----------
-  Future<void> _createAllUnits() async {
-    if (_draftUnits.isEmpty) {
-      ScaffoldMessenger.of(context)
-          .showSnackBar(const SnackBar(content: Text("Add at least one unit first.")));
+    setState(() => _busy = false);
+    if (result['success'] != true) {
+      await ApiError.show(context, ApiError.fromBody(result['error']));
       return;
     }
+    setState(() => _existing.removeAt(index));
+  }
 
-    const batchSize = 5;
-    setState(() {
-      _isCreatingUnits = true;
-      _creationProgressText = null;
-    });
+  // ------------------------------------------------------------ save
+  Future<void> _saveAndNext() async {
+    setState(() => _checked = true);
 
-    final totalBatches = (_draftUnits.length / batchSize).ceil();
-    int createdCount = 0;
-    int batchNumber = 0;
-
-    while (_draftUnits.isNotEmpty) {
-      batchNumber++;
-      final batch = _draftUnits.take(batchSize).toList();
-
-      setState(() => _creationProgressText = "Creating batch $batchNumber of $totalBatches...");
-
-      final unitsJson = batch.map((d) => d.toApiJson()).toList();
-      final result = await ProjectService.bulkCreateUnits(projectId: widget.projectId, units: unitsJson);
-
-      if (result["success"] == true) {
-        setState(() {
-          _draftUnits.removeRange(0, batch.length);
-        });
-        createdCount += batch.length;
-      } else {
-        setState(() {
-          _isCreatingUnits = false;
-          _creationProgressText = null;
-        });
-        if (!mounted) return;
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              "Batch $batchNumber failed: ${result["error"]}. "
-              "$createdCount unit(s) were created before this. Remaining units are still in the list below — you can try again.",
-            ),
-          ),
-        );
-        await _loadUnits();
+    for (var i = 0; i < _existing.length; i++) {
+      final problem = _existing[i].problem();
+      if (problem != null) {
+        await ApiError.show(context, '${_existing[i].title.isEmpty ? 'A unit' : _existing[i].title}: $problem');
+        if (mounted) await _editExisting(i);
+        return;
+      }
+    }
+    final seen = <String>{};
+    for (var i = 0; i < _fresh.length; i++) {
+      final problem = _fresh[i].problem();
+      if (problem != null) {
+        await ApiError.show(context, 'New unit ${i + 1}: $problem');
+        if (mounted) await _editFresh(i);
+        return;
+      }
+      if (!seen.add(_fresh[i].unitNumber.trim().toLowerCase())) {
+        setState(() => _errorIndex = i);
+        await ApiError.show(context, 'Unit number "${_fresh[i].unitNumber.trim()}" is used twice in your new units.');
         return;
       }
     }
 
-    setState(() {
-      _isCreatingUnits = false;
-      _creationProgressText = null;
-    });
+    setState(() => _busy = true);
 
+    for (final r in _existing.where((r) => r.dirty)) {
+      final res = await ListingPatchService.patch(r.existingId!, {
+        'title': r.title.trim(),
+        ...r.pricingJson(withPurpose: false),
+        'attributes': r.attributes,
+      });
+      if (!mounted) return;
+      if (res['success'] != true) {
+        setState(() => _busy = false);
+        await ApiError.show(context, '${r.title}: ${ApiError.fromBody(res['error'])}');
+        return;
+      }
+      r.dirty = false;
+    }
+
+    if (_fresh.isNotEmpty) {
+      _requestId = _requestId.isEmpty ? 'u${DateTime.now().microsecondsSinceEpoch}' : _requestId;
+      final res = await ProjectUnitsService.bulkCreate(
+        widget.projectId,
+        _fresh.map((r) => r.toBulkJson()).toList(),
+        _requestId,
+      );
+      if (!mounted) return;
+      if (res['success'] != true) {
+        final message = ApiError.fromBody(res['error']);
+        final m = RegExp(r'Row (\d+):').firstMatch(message);
+        setState(() {
+          _busy = false;
+          _errorIndex = m == null ? null : int.parse(m.group(1)!) - 1;
+        });
+        await ApiError.show(context, message);
+        return;
+      }
+      _requestId = '';
+      _fresh = [];
+      await UnitRowStore.clear(widget.projectId);
+    }
+
+    await _load(); // server ki taaza list
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text("$createdCount unit(s) created successfully.")),
-    );
-    await _loadUnits();
-  }
-
-  void _continue() {
+    setState(() => _busy = false);
     Navigator.push(
       context,
-      MaterialPageRoute(
-        builder: (_) => PostProjectMediaScreen(projectId: widget.projectId),
-      ),
+      MaterialPageRoute(builder: (_) => PostProjectMediaScreen(projectId: widget.projectId)),
     );
   }
 
-  Widget _existingUnitCard(Map<String, dynamic> unit) {
-    final rawAmount = unit['listing_type'] == 'rent'
-        ? (unit['rent_amount'] ?? unit['price'])
-        : (unit['total_price'] ?? unit['price']);
-    final displayAmount = NumberUtils.formatPrice(NumberUtils.parseFlexibleDouble(rawAmount));
-    return Card(
-      child: ListTile(
-        title: Text(unit['title'] ?? ''),
-        subtitle: Text("Status: ${unit['status']}  •  ₹$displayAmount"),
-        trailing: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            IconButton(
-              icon: const Icon(Icons.copy, size: 20),
-              tooltip: "Duplicate",
-              onPressed: () => _duplicateExistingUnit(unit),
-            ),
-            IconButton(
-              icon: const Icon(Icons.delete_outline, color: Colors.red, size: 20),
-              tooltip: "Delete",
-              onPressed: () => _deleteExistingUnit(unit),
-            ),
-          ],
+  Future<void> _onExitPressed() async {
+    if (_busy) return;
+    final choice = await WizardExit.askLeaveProject(context);
+    if (choice != null && mounted) WizardExit.toMyProjects(context);
+  }
+
+  // ------------------------------------------------------------ UI
+  Widget _statusChip(String status) => Container(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+        decoration: BoxDecoration(color: Colors.blue.shade50, borderRadius: BorderRadius.circular(12)),
+        child: Text(
+          status.isEmpty ? '' : status[0].toUpperCase() + status.substring(1).replaceAll('_', ' '),
+          style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600),
         ),
-      ),
-    );
-  }
+      );
 
-  Widget _draftUnitCard(int index) {
-    final draft = _draftUnits[index];
-    return Card(
-      color: Colors.orange.shade50,
-      child: ListTile(
-        title: Text(draft.unitNumber.isEmpty ? "(Unnamed unit)" : "Unit ${draft.unitNumber}"),
-        subtitle: Text("${draft.priceSummary()}  •  ${draft.status}  •  not yet created"),
-        onTap: () => _editDraftUnit(index),
-        trailing: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            IconButton(
-              icon: const Icon(Icons.copy, size: 20),
-              tooltip: "Duplicate",
-              onPressed: () => _duplicateDraftUnit(index),
-            ),
-            IconButton(
-              icon: const Icon(Icons.delete_outline, color: Colors.red, size: 20),
-              tooltip: "Delete",
-              onPressed: () => _deleteDraftUnit(index),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _projectInfoErrorBanner() {
-    if (_projectInfoError == null) return const SizedBox.shrink();
+  Widget _card(UnitRow r, {required String name, required bool error, required VoidCallback onEdit, required VoidCallback onCopy, required VoidCallback onDelete}) {
+    final problem = _checked ? r.problem() : null;
     return Container(
+      margin: const EdgeInsets.only(bottom: 10),
       padding: const EdgeInsets.all(12),
-      margin: const EdgeInsets.only(bottom: 16),
-      decoration: BoxDecoration(color: Colors.red.shade50, borderRadius: BorderRadius.circular(8)),
-      child: Row(
+      decoration: BoxDecoration(
+        border: Border.all(color: (error || problem != null) ? Colors.red : Colors.grey.shade300, width: (error || problem != null) ? 1.5 : 1),
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Expanded(child: Text(_projectInfoError!, style: const TextStyle(color: Colors.red))),
-          TextButton(onPressed: _loadProjectInfo, child: const Text("Retry")),
+          Row(
+            children: [
+              Expanded(child: Text(name, style: const TextStyle(fontWeight: FontWeight.bold))),
+              _statusChip(r.isExisting ? r.status : 'new'),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Text(r.priceLabel, style: const TextStyle(fontSize: 13)),
+          if (problem != null) Text(problem, style: const TextStyle(color: Colors.red, fontSize: 12)),
+          Row(
+            children: [
+              TextButton(onPressed: _busy ? null : onEdit, child: const Text('Edit')),
+              TextButton(onPressed: _busy ? null : onCopy, child: const Text('Duplicate')),
+              TextButton(
+                onPressed: _busy ? null : onDelete,
+                style: TextButton.styleFrom(foregroundColor: Colors.red),
+                child: const Text('Delete'),
+              ),
+            ],
+          ),
         ],
       ),
-    );
-  }
-
-  Widget _unitsSection() {
-    if (_isLoadingUnits) {
-      return const Padding(
-        padding: EdgeInsets.symmetric(vertical: 12),
-        child: Center(child: CircularProgressIndicator()),
-      );
-    }
-    if (_unitsError != null) {
-      return Container(
-        padding: const EdgeInsets.all(12),
-        decoration: BoxDecoration(color: Colors.red.shade50, borderRadius: BorderRadius.circular(8)),
-        child: Row(
-          children: [
-            Expanded(child: Text(_unitsError!, style: const TextStyle(color: Colors.red))),
-            TextButton(onPressed: _loadUnits, child: const Text("Retry")),
-          ],
-        ),
-      );
-    }
-    if (_existingUnits.isEmpty) return const SizedBox.shrink();
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        const Text("Existing Units", style: TextStyle(fontWeight: FontWeight.bold)),
-        const SizedBox(height: 8),
-        ..._existingUnits.map(_existingUnitCard),
-        const SizedBox(height: 20),
-      ],
     );
   }
 
   @override
   Widget build(BuildContext context) {
+    if (_loading) {
+      return Scaffold(appBar: AppBar(title: const Text('Units')), body: const Center(child: CircularProgressIndicator()));
+    }
+    if (_loadFailed) {
+      return Scaffold(
+        appBar: AppBar(title: const Text('Units')),
+        body: Center(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text('Could not load this project. Please check your internet.'),
+              const SizedBox(height: 12),
+              ElevatedButton(
+                onPressed: () {
+                  setState(() {
+                    _loading = true;
+                    _loadFailed = false;
+                  });
+                  _load();
+                },
+                child: const Text('Try Again'),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
     return Scaffold(
-      appBar: AppBar(title: const Text("Bulk Units")),
-      body: ListView(
-        padding: const EdgeInsets.all(16),
+      appBar: AppBar(
+        title: Text('Units${_projectName.isEmpty ? '' : ' - $_projectName'}'),
+        actions: [
+          IconButton(icon: const Icon(Icons.close), tooltip: 'Save & exit', onPressed: _busy ? null : _onExitPressed),
+        ],
+      ),
+      body: Stack(
         children: [
-          _projectInfoErrorBanner(),
-
-          _unitsSection(),
-
-          const Text("New Units", style: TextStyle(fontWeight: FontWeight.bold)),
-          const SizedBox(height: 4),
-          const Text(
-            "Add units below, then tap \"Create All Units\" to save them all at once.",
-            style: TextStyle(fontSize: 12, color: Colors.black54),
+          ListView(
+            padding: const EdgeInsets.all(16),
+            children: [
+              Text.rich(TextSpan(text: 'Listing for: ', children: [
+                TextSpan(text: _purpose == 'rent' ? 'Rent' : 'Sale', style: const TextStyle(fontWeight: FontWeight.bold)),
+              ])),
+              const SizedBox(height: 4),
+              const Text(
+                'Add all the units of this project. New units are saved as drafts when you tap Save & Next. '
+                'Units you add here stay on this phone until then.',
+                style: TextStyle(fontSize: 12, color: Colors.black54),
+              ),
+              if (_subTypes.isNotEmpty || _suitable.isNotEmpty)
+                Container(
+                  margin: const EdgeInsets.only(top: 12),
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(border: Border.all(color: Colors.grey.shade300), borderRadius: BorderRadius.circular(8)),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text('Default for all new units', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
+                      const Text(
+                        'These are copied to every new unit below. You can still change any unit separately.',
+                        style: TextStyle(fontSize: 12, color: Colors.black54),
+                      ),
+                      if (_subTypes.isNotEmpty)
+                        OptionGroup(
+                          title: _subLabel,
+                          options: _subTypes,
+                          selected: _defaultSub,
+                          multi: _subMulti,
+                          onPick: (c) => _pickDefault(true, c),
+                        ),
+                      if (_suitable.isNotEmpty)
+                        OptionGroup(
+                          title: 'Suitable for',
+                          options: _suitable,
+                          selected: _defaultSuit,
+                          multi: _suitMulti,
+                          onPick: (c) => _pickDefault(false, c),
+                        ),
+                    ],
+                  ),
+                ),
+              if (_existing.isNotEmpty) ...[
+                const SizedBox(height: 20),
+                Text('Existing units (${_existing.length})', style: const TextStyle(fontWeight: FontWeight.bold)),
+                const SizedBox(height: 8),
+                for (var i = 0; i < _existing.length; i++)
+                  _card(
+                    _existing[i],
+                    name: _existing[i].title,
+                    error: false,
+                    onEdit: () => _editExisting(i),
+                    onCopy: () => _addNew(_existing[i].duplicate()),
+                    onDelete: () => _deleteExisting(i),
+                  ),
+              ],
+              const SizedBox(height: 20),
+              Text('New units (${_fresh.length})', style: const TextStyle(fontWeight: FontWeight.bold)),
+              const SizedBox(height: 8),
+              if (_fresh.isEmpty)
+                const Padding(
+                  padding: EdgeInsets.symmetric(vertical: 8),
+                  child: Text('No new units added yet.', style: TextStyle(color: Colors.black54)),
+                ),
+              for (var i = 0; i < _fresh.length; i++)
+                _card(
+                  _fresh[i],
+                  name: _fresh[i].unitNumber.trim().isEmpty ? '(Unnamed unit)' : 'Unit ${_fresh[i].unitNumber.trim()}',
+                  error: _errorIndex == i,
+                  onEdit: () => _editFresh(i),
+                  onCopy: () => _addNew(_fresh[i].duplicate()),
+                  onDelete: () => _deleteFresh(i),
+                ),
+              OutlinedButton.icon(
+                onPressed: _busy ? null : () => _addNew(),
+                icon: const Icon(Icons.add),
+                label: const Text('Add Unit'),
+              ),
+              const SizedBox(height: 24),
+              Row(
+                children: [
+                  Expanded(child: OutlinedButton(onPressed: _busy ? null : () => Navigator.pop(context), child: const Text('Back'))),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    flex: 2,
+                    child: ElevatedButton(
+                      onPressed: _busy ? null : _saveAndNext,
+                      style: ElevatedButton.styleFrom(padding: const EdgeInsets.all(14)),
+                      child: const Text('Save & Next'),
+                    ),
+                  ),
+                ],
+              ),
+            ],
           ),
-          const SizedBox(height: 8),
-          if (_draftUnits.isEmpty)
-            const Padding(
-              padding: EdgeInsets.symmetric(vertical: 12),
-              child: Text("No new units added yet.", style: TextStyle(color: Colors.black54)),
-            )
-          else
-            for (int i = 0; i < _draftUnits.length; i++) _draftUnitCard(i),
-
-          const SizedBox(height: 8),
-          OutlinedButton.icon(
-            onPressed: _isLoadingAttributes ? null : _addNewUnit,
-            icon: _isLoadingAttributes
-                ? const SizedBox(height: 14, width: 14, child: CircularProgressIndicator(strokeWidth: 2))
-                : const Icon(Icons.add),
-            label: Text(_isLoadingAttributes ? "Loading..." : "Add Unit"),
-          ),
-
-          const SizedBox(height: 16),
-          if (_creationProgressText != null)
-            Padding(
-              padding: const EdgeInsets.only(bottom: 8),
-              child: Text(_creationProgressText!, style: const TextStyle(color: Colors.black54)),
-            ),
-          ElevatedButton(
-            onPressed: _isCreatingUnits ? null : _createAllUnits,
-            style: ElevatedButton.styleFrom(padding: const EdgeInsets.all(14)),
-            child: _isCreatingUnits
-                ? const SizedBox(height: 20, width: 20, child: CircularProgressIndicator(strokeWidth: 2))
-                : const Text("Create All Units"),
-          ),
-
-          const SizedBox(height: 24),
-          ElevatedButton(
-            onPressed: _continue,
-            style: ElevatedButton.styleFrom(
-              padding: const EdgeInsets.all(14),
-              backgroundColor: Colors.grey.shade300,
-              foregroundColor: Colors.black,
-            ),
-            child: const Text("Continue to Project Media"),
-          ),
+          if (_busy) Container(color: Colors.black12, child: const Center(child: CircularProgressIndicator())),
         ],
       ),
     );

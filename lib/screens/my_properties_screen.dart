@@ -10,6 +10,8 @@ import 'rent_tracking_screen.dart';
 import 'property_detail_screen.dart';
 import '../widgets/property_card_list.dart';
 import '../utils/auto_refresh.dart';
+import '../services/listing_patch_service.dart';
+import '../utils/api_error.dart';
 
 class MyPropertiesScreen extends StatefulWidget {
   const MyPropertiesScreen({super.key});
@@ -178,7 +180,49 @@ class _MyPropertiesScreenState extends State<MyPropertiesScreen> {
   }
 
   // ---------- EDIT (sahi route par) ----------
-  void _onEdit(Property property) {
+  bool _editBusy = false;
+
+  // Live / under-review listing ko pehle withdraw (Draft) karo, phir wizard kholo
+  Future<void> _onEdit(Property property) async {
+    if (_editBusy) return;
+    final status = property.status;
+    if (status == 'live' || status == 'under_review') {
+      final ok = await showDialog<bool>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('Edit this listing?'),
+          content: Text(
+            status == 'live'
+                ? 'This listing is live. To edit it, it will be taken offline and moved to Drafts. '
+                    'After you finish editing, submit it for review again; it goes live once the admin approves it.'
+                : 'This listing is under review. To edit it, it will be taken back from review and moved to Drafts. '
+                    'Submit it again after editing.',
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text('Cancel')),
+            ElevatedButton(
+              onPressed: () => Navigator.pop(dialogContext, true),
+              child: Text(status == 'live' ? 'Take offline & edit' : 'Take back & edit'),
+            ),
+          ],
+        ),
+      );
+      if (ok != true || !mounted) return;
+      _editBusy = true;
+      final result = await ListingPatchService.withdraw(property.id);
+      _editBusy = false;
+      if (!mounted) return;
+      if (result['success'] != true) {
+        await ApiError.show(context, ApiError.fromBody(result['error']));
+        return;
+      }
+      _silentLoad(); // card turant "Draft" dikhaye
+    }
+    if (!mounted) return;
+    _openEditor(property);
+  }
+
+  void _openEditor(Property property) {
     if (property.projectId != null) {
       Navigator.push(
         context,
